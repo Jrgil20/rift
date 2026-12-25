@@ -1,0 +1,37 @@
+{
+  "entries": [
+    {
+      "path": "~/Jrgil20/dev-ai-toolkit/skills",
+      "include_only": [
+        "tech-docs",
+        "code-review",
+        "commit-and-pr",
+        "clean-architecture",
+        "ddd-patterns",
+        "architecture-fitness-functions",
+        "test-strategy",
+        "property-based-testing",
+        "mutation-testing",
+        "real-integration-testing",
+        "anti-slop-pipeline",
+        "adversarial-verification",
+        "verification-metrics"
+      ]
+    },
+    {
+      "path": "~/Jrgil20/dev-ai-toolkit/vendor",
+      "include_only": [
+        "design-doc-mermaid",
+        "systematic-debugging",
+        "test-driven-development",
+        "verification-before-completion"
+      ]
+    },
+    {
+      "path": "~/Jrgil20/dev-ai-toolkit/external/cloudflare-security-audit/skills",
+      "include_only": [
+        "security-audit"
+      ]
+    }
+  ]
+}
