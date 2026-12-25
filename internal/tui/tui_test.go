@@ -7,17 +7,17 @@ import (
 	"testing"
 	"time"
 
-	tea "github.com/charmbracelet/bubbletea"
+	tea "charm.land/bubbletea/v2"
 
 	"github.com/Jrgil20/rift/internal/inspector"
 )
 
-func keyRune(r rune) tea.KeyMsg {
-	return tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}}
+func keyRune(r rune) tea.KeyPressMsg {
+	return tea.KeyPressMsg{Code: r, Text: string(r)}
 }
 
-func keyType(t tea.KeyType) tea.KeyMsg {
-	return tea.KeyMsg{Type: t}
+func keyCode(code rune) tea.KeyPressMsg {
+	return tea.KeyPressMsg{Code: code}
 }
 
 func step(t *testing.T, m Model, msg tea.Msg) (Model, tea.Cmd) {
@@ -89,14 +89,14 @@ func TestNavigationAndBoundsClamping(t *testing.T) {
 	if m.Selected() != 1 {
 		t.Fatalf("expected selected=1 after 'j', got %d", m.Selected())
 	}
-	m, _ = step(t, m, keyType(tea.KeyDown))
+	m, _ = step(t, m, keyCode(tea.KeyDown))
 	if m.Selected() != 2 {
 		t.Fatalf("expected selected=2 after down arrow, got %d", m.Selected())
 	}
 
 	// Clamp at upper bound (len-1).
 	m, _ = step(t, m, keyRune('j'))
-	m, _ = step(t, m, keyType(tea.KeyDown))
+	m, _ = step(t, m, keyCode(tea.KeyDown))
 	if m.Selected() != 2 {
 		t.Fatalf("expected selected clamped at 2, got %d", m.Selected())
 	}
@@ -106,14 +106,14 @@ func TestNavigationAndBoundsClamping(t *testing.T) {
 	if m.Selected() != 1 {
 		t.Fatalf("expected selected=1 after 'k', got %d", m.Selected())
 	}
-	m, _ = step(t, m, keyType(tea.KeyUp))
+	m, _ = step(t, m, keyCode(tea.KeyUp))
 	if m.Selected() != 0 {
 		t.Fatalf("expected selected=0 after up arrow, got %d", m.Selected())
 	}
 
 	// Clamp at lower bound (0).
 	m, _ = step(t, m, keyRune('k'))
-	m, _ = step(t, m, keyType(tea.KeyUp))
+	m, _ = step(t, m, keyCode(tea.KeyUp))
 	if m.Selected() != 0 {
 		t.Fatalf("expected selected clamped at 0, got %d", m.Selected())
 	}
@@ -129,12 +129,12 @@ func TestEnterTogglesDetailWithHeadersAndBody(t *testing.T) {
 	}
 
 	// Open detail view.
-	m, _ = step(t, m, keyType(tea.KeyEnter))
+	m, _ = step(t, m, keyCode(tea.KeyEnter))
 	if !m.ShowingDetail() {
 		t.Fatal("expected detail view open after Enter")
 	}
 
-	view := m.View()
+	view := m.View().Content
 	for _, want := range []string{
 		"X-Request-Id: req-123",
 		"X-Trace-Id: trace-456",
@@ -148,13 +148,13 @@ func TestEnterTogglesDetailWithHeadersAndBody(t *testing.T) {
 	}
 
 	// Toggle detail scroll and close.
-	m, _ = step(t, m, keyType(tea.KeyPgDown))
-	m, _ = step(t, m, keyType(tea.KeyPgUp))
-	m, _ = step(t, m, keyType(tea.KeyEnter))
+	m, _ = step(t, m, keyCode(tea.KeyPgDown))
+	m, _ = step(t, m, keyCode(tea.KeyPgUp))
+	m, _ = step(t, m, keyCode(tea.KeyEnter))
 	if m.ShowingDetail() {
 		t.Fatal("expected detail view closed after second Enter")
 	}
-	if strings.Contains(m.View(), "X-Request-Id: req-123") {
+	if strings.Contains(m.View().Content, "X-Request-Id: req-123") {
 		t.Fatal("expected request headers hidden when detail view is closed")
 	}
 }
@@ -192,7 +192,7 @@ func TestStatsAndStatusUpdatesReflectedInView(t *testing.T) {
 			P95:           88 * time.Millisecond,
 		},
 	})
-	view := m.View()
+	view := m.View().Content
 	for _, want := range []string{StatusOnline, "12ms", "88ms", "Dropped: 7", "Captured: 42"} {
 		if !strings.Contains(view, want) {
 			t.Fatalf("View() missing %q after StatsMsg\nview:\n%s", want, view)
@@ -209,7 +209,7 @@ func TestStatsAndStatusUpdatesReflectedInView(t *testing.T) {
 			ActiveSockets:  0,
 		},
 	})
-	if v := m.View(); !strings.Contains(v, StatusReconnecting) || !strings.Contains(v, "Reconnects: 1") {
+	if v := m.View().Content; !strings.Contains(v, StatusReconnecting) || !strings.Contains(v, "Reconnects: 1") {
 		t.Fatalf("View() did not reflect RECONNECTING status:\n%s", v)
 	}
 
@@ -222,7 +222,7 @@ func TestStatsAndStatusUpdatesReflectedInView(t *testing.T) {
 			ActiveSockets:  3,
 		},
 	})
-	if v := m.View(); !strings.Contains(v, StatusTakeover) || !strings.Contains(v, "Sockets: 3") {
+	if v := m.View().Content; !strings.Contains(v, StatusTakeover) || !strings.Contains(v, "Sockets: 3") {
 		t.Fatalf("View() did not reflect TAKEOVER status:\n%s", v)
 	}
 }
@@ -253,7 +253,7 @@ func TestTruncatedEntryMarkerAndReplayWarningAndCallback(t *testing.T) {
 	m, _ = step(t, m, EntryMsg{Entry: truncEntry})
 	m, _ = step(t, m, EntryMsg{Entry: bypassEntry})
 
-	view := m.View()
+	view := m.View().Content
 	if !strings.Contains(view, "[TRUNC]") {
 		t.Fatalf("expected [TRUNC] marker in View():\n%s", view)
 	}
@@ -262,8 +262,8 @@ func TestTruncatedEntryMarkerAndReplayWarningAndCallback(t *testing.T) {
 	}
 
 	// Open detail view on truncated entry to check truncation notice.
-	m, _ = step(t, m, keyType(tea.KeyEnter))
-	detailView := m.View()
+	m, _ = step(t, m, keyCode(tea.KeyEnter))
+	detailView := m.View().Content
 	if !strings.Contains(detailView, "TRUNCATED at 64 KB") {
 		t.Fatalf("expected truncation notice in detail view:\n%s", detailView)
 	}
@@ -276,8 +276,8 @@ func TestTruncatedEntryMarkerAndReplayWarningAndCallback(t *testing.T) {
 	if m.Warning() == "" || !strings.Contains(m.Warning(), "64 KB") {
 		t.Fatalf("expected truncation warning mentioning 64 KB, got %q", m.Warning())
 	}
-	if !strings.Contains(m.View(), m.Warning()) {
-		t.Fatalf("expected warning banner in View():\n%s", m.View())
+	if !strings.Contains(m.View().Content, m.Warning()) {
+		t.Fatalf("expected warning banner in View():\n%s", m.View().Content)
 	}
 	if cmd == nil {
 		t.Fatal("expected non-nil tea.Cmd from onReplay")
@@ -338,10 +338,10 @@ func TestRingCapAt500Entries(t *testing.T) {
 func TestQuitKeysReturnTeaQuit(t *testing.T) {
 	for _, tc := range []struct {
 		name string
-		msg  tea.KeyMsg
+		msg  tea.KeyPressMsg
 	}{
 		{name: "q", msg: keyRune('q')},
-		{name: "ctrl+c", msg: keyType(tea.KeyCtrlC)},
+		{name: "ctrl+c", msg: tea.KeyPressMsg{Code: 'c', Mod: tea.ModCtrl}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m := NewModel(SessionInfo{Status: StatusOnline}, nil, nil)
@@ -352,8 +352,8 @@ func TestQuitKeysReturnTeaQuit(t *testing.T) {
 			if _, ok := cmd().(tea.QuitMsg); !ok {
 				t.Fatalf("expected tea.QuitMsg from cmd(), got %T", cmd())
 			}
-			if m.View() != "" {
-				t.Fatalf("expected empty View() when quitting, got %q", m.View())
+			if m.View().Content != "" {
+				t.Fatalf("expected empty View() when quitting, got %q", m.View().Content)
 			}
 		})
 	}

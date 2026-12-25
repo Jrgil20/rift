@@ -1,9 +1,11 @@
+version: "2"
+
 run:
   timeout: 3m
   tests: true
 
 linters:
-  disable-all: true
+  default: none
   enable:
     - errcheck
     - govet
@@ -11,19 +13,17 @@ linters:
     - ineffassign
     - bodyclose
     - gosec
-
-linters-settings:
-  errcheck:
-    check-type-assertions: false
-    check-blank: false
-  gosec:
-    excludes:
-      - G104 # Covered by errcheck where appropriate
-      - G404 # Non-crypto math/rand used for jitter/backoff in tests and faultnet
-
-issues:
-  exclude-rules:
-    - path: _test\.go
-      linters:
-        - gosec
-        - errcheck
+  settings:
+    errcheck:
+      check-type-assertions: false
+      check-blank: false
+    gosec:
+      excludes:
+        - G104 # Covered by errcheck where appropriate
+        - G404 # Non-crypto math/rand used for jitter/backoff in tests and faultnet
+  exclusions:
+    rules:
+      - path: _test\.go
+        linters:
+          - gosec
+          - errcheck

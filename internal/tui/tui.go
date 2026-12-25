@@ -10,8 +10,8 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
+	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 
 	"github.com/Jrgil20/rift/internal/inspector"
 )
@@ -188,7 +188,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
-	case tea.KeyMsg:
+	case tea.KeyPressMsg:
 		switch msg.String() {
 		case "j", "down":
 			if len(m.entries) > 0 && m.selected < len(m.entries)-1 {
@@ -257,9 +257,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 // View implements tea.Model, rendering the header, traffic table, optional detail pane, and footer.
-func (m Model) View() string {
+func (m Model) View() tea.View {
 	if m.quitting {
-		return ""
+		v := tea.NewView("")
+		v.AltScreen = true
+		return v
 	}
 
 	var sections []string
@@ -277,7 +279,9 @@ func (m Model) View() string {
 
 	sections = append(sections, footerStyle.Render("Keys: j/k ↑/↓ nav • enter detail • r replay • c clear • q/ctrl+c quit"))
 
-	return strings.Join(sections, "\n")
+	v := tea.NewView(strings.Join(sections, "\n"))
+	v.AltScreen = true
+	return v
 }
 
 // Selected returns the currently highlighted entry index.
@@ -360,11 +364,11 @@ func (m Model) renderHeader() string {
 		statusBadge = lipgloss.NewStyle().Bold(true).Render(status)
 	}
 
-	pub := m.PublicEndpoint
+	pub := sanitizeText(m.PublicEndpoint)
 	if pub == "" {
 		pub = "-"
 	}
-	loc := m.LocalAddr
+	loc := sanitizeText(m.LocalAddr)
 	if loc == "" {
 		loc = "-"
 	}
@@ -421,7 +425,7 @@ func (m Model) renderTable() string {
 			cursor = "> "
 		}
 
-		path := e.Path
+		path := sanitizeText(e.Path)
 		if path == "" {
 			path = "/"
 		}
@@ -440,7 +444,7 @@ func (m Model) renderTable() string {
 			cursor,
 			e.ID,
 			e.StatusCode,
-			e.Method,
+			sanitizeText(e.Method),
 			path,
 			formatDuration(e.Duration),
 			formatBytes(size),
@@ -462,18 +466,18 @@ func (m Model) renderTable() string {
 
 func (m Model) renderDetail(e inspector.Entry) string {
 	var lines []string
-	path := e.Path
+	path := sanitizeText(e.Path)
 	if path == "" {
 		path = "/"
 	}
 	target := path
 	if e.Host != "" {
-		target = e.Host + path
+		target = sanitizeText(e.Host) + path
 	}
 
 	lines = append(lines, sectionTitleStyle.Render(fmt.Sprintf(
 		"Detail #%d: %s %s -> %d (%s)",
-		e.ID, e.Method, target, e.StatusCode, formatDuration(e.Duration),
+		e.ID, sanitizeText(e.Method), target, e.StatusCode, formatDuration(e.Duration),
 	)))
 
 	if e.Bypassed {
@@ -545,7 +549,7 @@ func formatHeaders(h http.Header) []string {
 
 	lines := make([]string, 0, len(keys))
 	for _, k := range keys {
-		lines = append(lines, fmt.Sprintf("  %s: %s", k, strings.Join(h[k], ", ")))
+		lines = append(lines, fmt.Sprintf("  %s: %s", sanitizeText(k), sanitizeText(strings.Join(h[k], ", "))))
 	}
 	return lines
 }

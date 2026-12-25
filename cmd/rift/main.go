@@ -16,7 +16,7 @@ import (
 	"syscall"
 	"time"
 
-	tea "github.com/charmbracelet/bubbletea"
+	tea "charm.land/bubbletea/v2"
 
 	"github.com/Jrgil20/rift/internal/acl"
 	"github.com/Jrgil20/rift/internal/client"
@@ -30,7 +30,6 @@ const (
 	defaultControlAddr = "127.0.0.1:4443"
 	defaultHTTPAddr    = "127.0.0.1:8080"
 	defaultBaseDomain  = "localhost"
-	defaultPprofAddr   = "127.0.0.1:6060"
 	shutdownTimeout    = 5 * time.Second
 )
 
@@ -184,7 +183,7 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&keyPath, "key", "", "Path to server private key PEM (required)")
 	fs.StringVar(&aclPath, "acl", "", "Optional path to YAML ACL policy file")
 	fs.StringVar(&metricsAddr, "metrics-addr", "", "Optional Prometheus /metrics listener address")
-	fs.BoolVar(&enablePprof, "pprof", false, "Expose /debug/pprof/ on the metrics listener (defaults to 127.0.0.1:6060 if --metrics-addr is unset)")
+	fs.BoolVar(&enablePprof, "pprof", false, "Mount /debug/pprof/ on --metrics-addr (secure by default: requires --metrics-addr)")
 
 	usage := func(w io.Writer) {
 		printFlagUsage(w, "rift serve --ca <crt> --cert <crt> --key <key> [flags]", fs)
@@ -201,7 +200,9 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 	}
 
 	if enablePprof && strings.TrimSpace(metricsAddr) == "" {
-		metricsAddr = defaultPprofAddr
+		_, _ = fmt.Fprintln(stderr, "error: --pprof requires --metrics-addr bound to a loopback address (e.g. 127.0.0.1:6060)")
+		usage(stderr)
+		return 2
 	}
 
 	tlsCfg, err := pki.ServerTLSConfigFromFiles(caPath, certPath, keyPath)
@@ -268,13 +269,14 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 
 func runHTTP(args []string, stdout, stderr io.Writer) int {
 	var (
-		serverAddr  string
-		subdomain   string
-		caPath      string
-		certPath    string
-		keyPath     string
-		headless    bool
-		metricsAddr string
+		serverAddr    string
+		subdomain     string
+		caPath        string
+		certPath      string
+		keyPath       string
+		headless      bool
+		metricsAddr   string
+		redactHeaders bool
 	)
 
 	fs := newFlagSet("rift http")
@@ -285,9 +287,10 @@ func runHTTP(args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&keyPath, "key", "", "Path to client private key PEM (required)")
 	fs.BoolVar(&headless, "headless", false, "Run in headless JSON logging mode without TUI")
 	fs.StringVar(&metricsAddr, "metrics-addr", "", "Optional Prometheus /metrics listener address")
+	fs.BoolVar(&redactHeaders, "redact-headers", true, "Redact sensitive headers (Authorization, Cookie, Set-Cookie) in inspector captures")
 
 	usage := func(w io.Writer) {
-		printFlagUsage(w, "rift http <local-addr> --server <ip:port> --subdomain <name> --ca <crt> --cert <crt> --key <key> [--headless] [--metrics-addr <ip:port>]", fs)
+		printFlagUsage(w, "rift http <local-addr> --server <ip:port> --subdomain <name> --ca <crt> --cert <crt> --key <key> [--headless] [--metrics-addr <ip:port>] [--redact-headers=true]", fs)
 	}
 
 	pos, err := parseFlagsWithPositional(fs, args)
@@ -319,15 +322,16 @@ func runHTTP(args []string, stdout, stderr io.Writer) int {
 	}
 
 	return executeClient(clientRunOpts{
-		Mode:        "http",
-		LocalAddr:   localAddr,
-		ServerAddr:  serverAddr,
-		Subdomain:   subdomain,
-		CAPath:      caPath,
-		CertPath:    certPath,
-		KeyPath:     keyPath,
-		Headless:    headless,
-		MetricsAddr: metricsAddr,
+		Mode:                   "http",
+		LocalAddr:              localAddr,
+		ServerAddr:             serverAddr,
+		Subdomain:              subdomain,
+		CAPath:                 caPath,
+		CertPath:               certPath,
+		KeyPath:                keyPath,
+		Headless:               headless,
+		MetricsAddr:            metricsAddr,
+		DisableHeaderRedaction: !redactHeaders,
 	}, stdout, stderr)
 }
 
@@ -402,16 +406,17 @@ func runTCP(args []string, stdout, stderr io.Writer) int {
 }
 
 type clientRunOpts struct {
-	Mode        string
-	LocalAddr   string
-	ServerAddr  string
-	Subdomain   string
-	RemotePort  int
-	CAPath      string
-	CertPath    string
-	KeyPath     string
-	Headless    bool
-	MetricsAddr string
+	Mode                   string
+	LocalAddr              string
+	ServerAddr             string
+	Subdomain              string
+	RemotePort             int
+	CAPath                 string
+	CertPath               string
+	KeyPath                string
+	Headless               bool
+	MetricsAddr            string
+	DisableHeaderRedaction bool
 }
 
 func executeClient(opts clientRunOpts, stdout, stderr io.Writer) int {
@@ -459,15 +464,16 @@ func runClientHeadless(ctx context.Context, opts clientRunOpts, tlsCfg *tls.Conf
 	}
 
 	cli, err := client.New(client.Config{
-		ServerAddr:  opts.ServerAddr,
-		LocalAddr:   opts.LocalAddr,
-		Mode:        opts.Mode,
-		Subdomain:   opts.Subdomain,
-		RemotePort:  opts.RemotePort,
-		TLSConfig:   tlsCfg,
-		Inspector:   insp,
-		MetricsAddr: opts.MetricsAddr,
-		Logger:      logger,
+		ServerAddr:             opts.ServerAddr,
+		LocalAddr:              opts.LocalAddr,
+		Mode:                   opts.Mode,
+		Subdomain:              opts.Subdomain,
+		RemotePort:             opts.RemotePort,
+		TLSConfig:              tlsCfg,
+		Inspector:              insp,
+		DisableHeaderRedaction: opts.DisableHeaderRedaction,
+		MetricsAddr:            opts.MetricsAddr,
+		Logger:                 logger,
 		OnStatus: func(ev client.StatusEvent) {
 			attrs := []any{
 				"status", string(ev.Status),
@@ -529,7 +535,7 @@ func runClientTUI(sigCtx context.Context, opts clientRunOpts, tlsCfg *tls.Config
 		LocalAddr: opts.LocalAddr,
 	}, onReplay, onClear)
 
-	p := tea.NewProgram(model, tea.WithAltScreen(), tea.WithContext(tuiCtx))
+	p := tea.NewProgram(model, tea.WithContext(tuiCtx))
 
 	if insp != nil {
 		insp.Subscribe(func(e inspector.Entry) {
@@ -540,15 +546,16 @@ func runClientTUI(sigCtx context.Context, opts clientRunOpts, tlsCfg *tls.Config
 
 	var err error
 	cli, err = client.New(client.Config{
-		ServerAddr:  opts.ServerAddr,
-		LocalAddr:   opts.LocalAddr,
-		Mode:        opts.Mode,
-		Subdomain:   opts.Subdomain,
-		RemotePort:  opts.RemotePort,
-		TLSConfig:   tlsCfg,
-		Inspector:   insp,
-		MetricsAddr: opts.MetricsAddr,
-		Logger:      slog.New(slog.NewJSONHandler(io.Discard, nil)),
+		ServerAddr:             opts.ServerAddr,
+		LocalAddr:              opts.LocalAddr,
+		Mode:                   opts.Mode,
+		Subdomain:              opts.Subdomain,
+		RemotePort:             opts.RemotePort,
+		TLSConfig:              tlsCfg,
+		Inspector:              insp,
+		DisableHeaderRedaction: opts.DisableHeaderRedaction,
+		MetricsAddr:            opts.MetricsAddr,
+		Logger:                 slog.New(slog.NewJSONHandler(io.Discard, nil)),
 		OnStatus: func(ev client.StatusEvent) {
 			p.Send(tui.StatusMsg{
 				Info: tui.SessionInfo{
