@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -167,6 +168,10 @@ func TestHelpers(t *testing.T) {
 // and `rift http --headless` processes, verifies live HTTP forwarding with Host: app.localhost,
 // and asserts clean exit code 0 on SIGTERM and SIGINT without hanging or orphan processes.
 func TestCLIEndToEndSignalShutdown(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("relies on POSIX SIGINT/SIGTERM delivery via os.Process.Signal, which Windows does not support")
+	}
+
 	binPath := filepath.Join(t.TempDir(), "rift")
 	buildCmd := exec.Command("go", "build", "-o", binPath, ".")
 	buildCmd.Env = append(os.Environ(), "CGO_ENABLED=0")

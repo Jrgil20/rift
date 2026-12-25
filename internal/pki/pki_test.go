@@ -9,11 +9,25 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
 	"github.com/Jrgil20/rift/internal/pki"
 )
+
+// assertPrivateKeyPerm verifies POSIX 0600 permissions on private key files.
+// Windows does not expose Unix mode bits through os.FileMode (it reports 0666);
+// key files there rely on NTFS ACLs inherited from the parent directory.
+func assertPrivateKeyPerm(t *testing.T, path string, info os.FileInfo) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		return
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("%s perm = %o, want 0600", filepath.Base(path), info.Mode().Perm())
+	}
+}
 
 type handshakeResult struct {
 	state tls.ConnectionState
@@ -232,9 +246,7 @@ func TestGateF1_InitCAAndIssueCertFilesWithFromFiles(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stat ca.key: %v", err)
 	}
-	if caKeyInfo.Mode().Perm() != 0o600 {
-		t.Fatalf("ca.key perm = %o, want 0600", caKeyInfo.Mode().Perm())
-	}
+	assertPrivateKeyPerm(t, caKeyPath, caKeyInfo)
 
 	srvCertPath, srvKeyPath, err := pki.IssueCertFiles(caDir, "rift-server", "server", []string{"localhost", "127.0.0.1"}, "")
 	if err != nil {
@@ -244,9 +256,7 @@ func TestGateF1_InitCAAndIssueCertFilesWithFromFiles(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stat server key: %v", err)
 	}
-	if srvKeyInfo.Mode().Perm() != 0o600 {
-		t.Fatalf("server key perm = %o, want 0600", srvKeyInfo.Mode().Perm())
-	}
+	assertPrivateKeyPerm(t, srvKeyPath, srvKeyInfo)
 
 	outDir := filepath.Join(t.TempDir(), "clients")
 	cliCertPath, cliKeyPath, err := pki.IssueCertFiles(caDir, "edge-node-1", "client", nil, outDir)
@@ -257,9 +267,7 @@ func TestGateF1_InitCAAndIssueCertFilesWithFromFiles(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stat client key: %v", err)
 	}
-	if cliKeyInfo.Mode().Perm() != 0o600 {
-		t.Fatalf("client key perm = %o, want 0600", cliKeyInfo.Mode().Perm())
-	}
+	assertPrivateKeyPerm(t, cliKeyPath, cliKeyInfo)
 
 	serverCfg, err := pki.ServerTLSConfigFromFiles(caCertPath, srvCertPath, srvKeyPath)
 	if err != nil {
@@ -419,9 +427,7 @@ func TestPKIHardenings(t *testing.T) {
 		if err != nil {
 			t.Fatalf("stat ca.key: %v", err)
 		}
-		if info.Mode().Perm() != 0o600 {
-			t.Fatalf("ca.key perm = %o, want 0600", info.Mode().Perm())
-		}
+		assertPrivateKeyPerm(t, caKeyPath, info)
 
 		clientKeyPath := filepath.Join(caDir, "edge.key")
 		if err := os.WriteFile(clientKeyPath, []byte("stale"), 0o644); err != nil {
@@ -434,8 +440,6 @@ func TestPKIHardenings(t *testing.T) {
 		if err != nil {
 			t.Fatalf("stat edge.key: %v", err)
 		}
-		if cinfo.Mode().Perm() != 0o600 {
-			t.Fatalf("edge.key perm = %o, want 0600", cinfo.Mode().Perm())
-		}
+		assertPrivateKeyPerm(t, clientKeyPath, cinfo)
 	})
 }

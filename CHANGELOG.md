@@ -7,6 +7,7 @@ El formato sigue [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y l
 
 ### Added
 
+- **Licencia:** MIT (`LICENSE`).
 - **Documentación fundacional:** `SPEC.md`, `PLAN.md`, `AGENTS.md`, `docs/adr/0001`–`0006`, `docs/PLAN_REVIEW.md` y `.agents/skills.json`.
 - **Fase 0 — Bootstrap y `FaultConn`:** `go.mod`, `Makefile`, `.golangci.yml`, `.gitignore`, `.github/workflows/ci.yml` e `internal/faultnet` (latencia/jitter, blackhole con cancelación por deadline, RST abrupto y token bucket en stdlib, con `goleak`).
 - **Fase 1 — PKI Ed25519 y mTLS 1.3:** `internal/pki` (CA 5 años, emisión server/client 1 año con SANs, bundle efímero en memoria, `tls.Config` con TLS 1.3 y `RequireAndVerifyClientCert`, extracción estricta de CN).
@@ -21,6 +22,10 @@ El formato sigue [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y l
 
 - Migración de TUI a `charm.land/bubbletea/v2` (`v2.4.1`) y `charm.land/lipgloss/v2` (`v2.1.1`) sobre Go `1.26` y `golangci-lint` v2 (`v2.16.0`).
 - Cierre de `SPEC.md` §9 y `docs/PLAN_REVIEW.md` con todas las decisiones técnicas confirmadas.
+
+### Fixed
+
+- Portabilidad de tests en Windows: el test de señales POSIX (`TestCLIEndToEndSignalShutdown`) se omite en Windows y las aserciones de permisos `0600` de claves (`internal/pki`) solo se aplican en sistemas POSIX (en Windows las claves dependen de ACL NTFS heredadas).
 
 ### Security
 

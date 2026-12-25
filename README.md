@@ -26,7 +26,7 @@ Decisiones arquitectónicas congeladas en [`docs/adr/`](docs/adr/) ([ADR-0001](d
 
 ## Setup y Demo Local
 
-Requisitos: Go `1.24+` y `golangci-lint` (opcional para `make lint`).
+Requisitos: Go `1.26+` y `golangci-lint` (opcional para `make lint`).
 
 1. Compilar el binario estático:
 
@@ -129,3 +129,7 @@ rift/
 ├── PLAN.md          # Roadmap atómico Fases 0–7 y puertas de validación
 └── AGENTS.md        # Reglas operativas para agentes de código
 ```
+
+## Licencia
+
+MIT — ver [`LICENSE`](LICENSE).
