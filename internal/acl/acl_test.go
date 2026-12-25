@@ -302,3 +302,44 @@ func TestLoadFile(t *testing.T) {
 		t.Fatalf("LoadFile(missing) err = %v, want ErrInvalidConfig", err)
 	}
 }
+
+func TestACLSubdomainNormalizationAndLabelWildcards(t *testing.T) {
+	const policyYAML = `
+rules:
+  - cn: "upper-client"
+    allowed_subdomains: ["API", "CORE-*", "*.APP"]
+    max_tunnels: 5
+  - cn: "single-wildcard"
+    allowed_subdomains: ["*"]
+    max_tunnels: 5
+`
+	eng, err := acl.Parse([]byte(policyYAML))
+	if err != nil {
+		t.Fatalf("Parse() unexpected error: %v", err)
+	}
+
+	cases := []struct {
+		name      string
+		cn        string
+		subdomain string
+		wantErr   error
+	}{
+		{name: "uppercase exact rule matches lowercase", cn: "upper-client", subdomain: "api", wantErr: nil},
+		{name: "uppercase wildcard rule matches lowercase", cn: "upper-client", subdomain: "core-api", wantErr: nil},
+		{name: "core-* rejects cross-label dot", cn: "upper-client", subdomain: "core-api.evil", wantErr: acl.ErrUnauthorized},
+		{name: "multi-label wildcard matches single prefix label", cn: "upper-client", subdomain: "v1.app", wantErr: nil},
+		{name: "multi-label wildcard rejects nested prefix labels", cn: "upper-client", subdomain: "a.b.app", wantErr: acl.ErrUnauthorized},
+		{name: "multi-label wildcard rejects bare suffix", cn: "upper-client", subdomain: "app", wantErr: acl.ErrUnauthorized},
+		{name: "single * matches single label", cn: "single-wildcard", subdomain: "service", wantErr: nil},
+		{name: "single * rejects multi-label subdomain", cn: "single-wildcard", subdomain: "service.evil", wantErr: acl.ErrUnauthorized},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := eng.AllowHTTP(tc.cn, tc.subdomain, 0)
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("AllowHTTP(%q, %q) = %v, want %v", tc.cn, tc.subdomain, err, tc.wantErr)
+			}
+		})
+	}
+}

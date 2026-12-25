@@ -298,6 +298,22 @@ func TestDecodeErrors(t *testing.T) {
 				return err
 			},
 		},
+		{
+			name: "null payload",
+			data: []byte(`null`),
+			call: func(data []byte) error {
+				_, err := Decode[RegisterReq](data)
+				return err
+			},
+		},
+		{
+			name: "padded null payload",
+			data: []byte("  null \n"),
+			call: func(data []byte) error {
+				_, err := Decode[Ping](data)
+				return err
+			},
+		},
 	}
 
 	for _, tc := range tests {

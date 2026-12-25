@@ -15,11 +15,15 @@ const (
 	DefaultRingCapacity = 500
 	// MaxBodyCapture is the default maximum number of bytes captured per HTTP body (64 KB).
 	MaxBodyCapture = 65536
+	// MaxHeaderCapture is the default maximum number of bytes captured across HTTP headers (64 KB).
+	MaxHeaderCapture = 65536
 	// DefaultEventBuffer is the default capacity of the non-blocking telemetry channel.
 	DefaultEventBuffer = 1024
 	// DefaultReplayTimeout is the timeout applied to replayed HTTP requests.
 	DefaultReplayTimeout = 30 * time.Second
 )
+
+const redactedHeaderValue = "[REDACTED]"
 
 // Entry represents a single captured L7 HTTP transaction.
 type Entry struct {
@@ -50,13 +54,69 @@ type Stats struct {
 	P95           time.Duration
 }
 
+// RedactHeaders clones h and replaces the values of sensitive headers
+// (Authorization, Proxy-Authorization, Cookie, Set-Cookie) with "[REDACTED]".
+func RedactHeaders(h http.Header) http.Header {
+	if h == nil {
+		return nil
+	}
+	out := h.Clone()
+	for k := range out {
+		switch http.CanonicalHeaderKey(k) {
+		case "Authorization", "Proxy-Authorization", "Cookie", "Set-Cookie":
+			out[k] = []string{redactedHeaderValue}
+		}
+	}
+	return out
+}
+
+// CapHeaders clones h up to maxBytes total key+value bytes, stopping safely if
+// the budget is exceeded.
+func CapHeaders(h http.Header, maxBytes int) http.Header {
+	if h == nil {
+		return nil
+	}
+	if maxBytes <= 0 {
+		return make(http.Header)
+	}
+
+	keys := make([]string, 0, len(h))
+	for k := range h {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+
+	out := make(http.Header)
+	total := 0
+	for _, k := range keys {
+		vals := h[k]
+		if len(vals) == 0 {
+			if total+len(k) > maxBytes {
+				return out
+			}
+			out[k] = nil
+			total += len(k)
+			continue
+		}
+		for _, v := range vals {
+			entryBytes := len(k) + len(v)
+			if total+entryBytes > maxBytes {
+				return out
+			}
+			out[k] = append(out[k], v)
+			total += entryBytes
+		}
+	}
+	return out
+}
+
 // ShouldBypass reports whether body capture should be bypassed for streaming
 // traffic such as WebSocket upgrades or Server-Sent Events (text/event-stream).
 func ShouldBypass(reqHeaders, respHeaders http.Header) bool {
-	if hasWebSocketUpgrade(reqHeaders) || hasWebSocketUpgrade(respHeaders) {
+	if (hasWebSocketUpgrade(reqHeaders) && hasConnectionUpgrade(reqHeaders)) || hasWebSocketUpgrade(respHeaders) {
 		return true
 	}
-	if hasEventStreamContentType(reqHeaders) || hasEventStreamContentType(respHeaders) {
+	if hasEventStreamContentType(respHeaders) {
 		return true
 	}
 	return false
@@ -70,6 +130,22 @@ func hasWebSocketUpgrade(h http.Header) bool {
 		for _, v := range vals {
 			if strings.EqualFold(strings.TrimSpace(v), "websocket") {
 				return true
+			}
+		}
+	}
+	return false
+}
+
+func hasConnectionUpgrade(h http.Header) bool {
+	for k, vals := range h {
+		if !strings.EqualFold(k, "Connection") {
+			continue
+		}
+		for _, v := range vals {
+			for _, token := range strings.Split(v, ",") {
+				if strings.EqualFold(strings.TrimSpace(token), "upgrade") {
+					return true
+				}
 			}
 		}
 	}

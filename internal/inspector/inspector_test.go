@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -111,10 +112,34 @@ func TestShouldBypass(t *testing.T) {
 			want:        true,
 		},
 		{
-			name:        "websocket upgrade mixed case",
-			reqHeaders:  http.Header{"Upgrade": {"WebSocket"}},
+			name:        "websocket upgrade mixed case with connection list",
+			reqHeaders:  http.Header{"Upgrade": {"WebSocket"}, "Connection": {"keep-alive, upgrade"}},
 			respHeaders: nil,
 			want:        true,
+		},
+		{
+			name:        "websocket upgrade in request without connection upgrade",
+			reqHeaders:  http.Header{"Upgrade": {"WebSocket"}},
+			respHeaders: nil,
+			want:        false,
+		},
+		{
+			name:        "websocket upgrade in request with non-upgrade connection",
+			reqHeaders:  http.Header{"Upgrade": {"websocket"}, "Connection": {"keep-alive"}},
+			respHeaders: nil,
+			want:        false,
+		},
+		{
+			name:        "websocket upgrade in response headers",
+			reqHeaders:  nil,
+			respHeaders: http.Header{"Upgrade": {"websocket"}},
+			want:        true,
+		},
+		{
+			name:        "sse content-type only in request headers",
+			reqHeaders:  http.Header{"Content-Type": {"text/event-stream"}},
+			respHeaders: http.Header{"Content-Type": {"application/json"}},
+			want:        false,
 		},
 		{
 			name:        "sse response with charset",
@@ -443,5 +468,181 @@ func TestRingBufferWrapAndPercentiles(t *testing.T) {
 	}
 	if err := insp.Close(); err != nil {
 		t.Fatalf("second Close() error: %v", err)
+	}
+}
+
+func TestRedactHeaders(t *testing.T) {
+	if got := RedactHeaders(nil); got != nil {
+		t.Fatalf("RedactHeaders(nil) = %v, want nil", got)
+	}
+
+	orig := http.Header{
+		"Authorization":       {"Bearer secret-token"},
+		"Proxy-Authorization": {"Basic dXNlcjpwYXNz"},
+		"Cookie":              {"session=abc; csrf=xyz"},
+		"Set-Cookie":          {"session=abc; HttpOnly", "prefs=dark"},
+		"Content-Type":        {"application/json"},
+		"X-Request-Id":        {"req-42"},
+	}
+
+	redacted := RedactHeaders(orig)
+
+	for _, key := range []string{"Authorization", "Proxy-Authorization", "Cookie", "Set-Cookie"} {
+		vals := redacted[key]
+		if len(vals) != 1 || vals[0] != "[REDACTED]" {
+			t.Fatalf("redacted[%q] = %v, want [REDACTED]", key, vals)
+		}
+	}
+
+	if got := redacted.Get("Content-Type"); got != "application/json" {
+		t.Fatalf("Content-Type = %q, want application/json", got)
+	}
+	if got := redacted.Get("X-Request-Id"); got != "req-42" {
+		t.Fatalf("X-Request-Id = %q, want req-42", got)
+	}
+
+	// Ensure original header map was not mutated.
+	if orig.Get("Authorization") != "Bearer secret-token" {
+		t.Fatalf("original Authorization was mutated: %q", orig.Get("Authorization"))
+	}
+	if orig.Get("Cookie") != "session=abc; csrf=xyz" {
+		t.Fatalf("original Cookie was mutated: %q", orig.Get("Cookie"))
+	}
+}
+
+func TestCapHeaders(t *testing.T) {
+	if got := CapHeaders(nil, MaxHeaderCapture); got != nil {
+		t.Fatalf("CapHeaders(nil) = %v, want nil", got)
+	}
+	if got := CapHeaders(http.Header{"X-Test": {"1"}}, 0); len(got) != 0 {
+		t.Fatalf("CapHeaders(..., 0) = %v, want empty", got)
+	}
+
+	massive := http.Header{
+		"X-Alpha": {"short"},
+	}
+	for i := 0; i < 200; i++ {
+		key := http.CanonicalHeaderKey("X-Huge-" + strings.Repeat("A", 10) + string(rune('0'+i%10)))
+		massive.Add(key, strings.Repeat("V", 1024))
+	}
+
+	capped := CapHeaders(massive, MaxHeaderCapture)
+	totalBytes := 0
+	for k, vals := range capped {
+		for _, v := range vals {
+			totalBytes += len(k) + len(v)
+		}
+	}
+	if totalBytes == 0 || totalBytes > MaxHeaderCapture {
+		t.Fatalf("total capped header bytes = %d, want in (0, %d]", totalBytes, MaxHeaderCapture)
+	}
+
+	smallCap := CapHeaders(http.Header{
+		"A-First":  {"1234"},      // 7 + 4 = 11 bytes
+		"B-Second": {"123456789"}, // 8 + 9 = 17 bytes (exceeds 20)
+	}, 20)
+	if len(smallCap) != 1 || smallCap.Get("A-First") != "1234" {
+		t.Fatalf("smallCap = %v, want only A-First", smallCap)
+	}
+}
+
+func TestReplayDoesNotFollowRedirects(t *testing.T) {
+	var targetHits atomic.Int32
+	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "should-never-reach")
+	}))
+	defer targetSrv.Close()
+
+	for _, status := range []int{http.StatusFound, http.StatusTemporaryRedirect} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			redirectSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				http.Redirect(w, r, targetSrv.URL+"/secret", status)
+			}))
+			defer redirectSrv.Close()
+
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+
+			replayed, err := Replay(ctx, redirectSrv.URL, Entry{
+				Method: http.MethodGet,
+				Path:   "/login",
+			}, nil)
+			if err != nil {
+				t.Fatalf("Replay() error: %v", err)
+			}
+			if replayed.StatusCode != status {
+				t.Fatalf("StatusCode = %d, want %d", replayed.StatusCode, status)
+			}
+			if replayed.RespHeaders.Get("Location") != targetSrv.URL+"/secret" {
+				t.Fatalf("Location header = %q, want %q", replayed.RespHeaders.Get("Location"), targetSrv.URL+"/secret")
+			}
+			if targetHits.Load() != 0 {
+				t.Fatalf("redirect target was hit %d times, want 0", targetHits.Load())
+			}
+		})
+	}
+}
+
+func TestReplaySSEBypassDoesNotHang(t *testing.T) {
+	stopCh := make(chan struct{})
+	defer close(stopCh)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			http.Error(w, "no flusher", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "data: initial\n\n")
+		flusher.Flush()
+
+		select {
+		case <-stopCh:
+		case <-r.Context().Done():
+		}
+	}))
+	defer srv.Close()
+
+	insp := New(16, 16)
+	defer func() { _ = insp.Close() }()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	start := time.Now()
+	replayed, err := Replay(ctx, srv.URL, Entry{
+		Method: http.MethodGet,
+		Path:   "/events",
+	}, insp)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("Replay() error: %v", err)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("Replay() on SSE stream took %v, expected immediate return", elapsed)
+	}
+	if !replayed.Bypassed {
+		t.Fatal("replayed.Bypassed = false, want true")
+	}
+	if !replayed.Replayed {
+		t.Fatal("replayed.Replayed = false, want true")
+	}
+	if replayed.StatusCode != http.StatusOK {
+		t.Fatalf("replayed.StatusCode = %d, want 200", replayed.StatusCode)
+	}
+	if len(replayed.RespBody) != 0 {
+		t.Fatalf("len(replayed.RespBody) = %d, want 0", len(replayed.RespBody))
+	}
+
+	if !insp.Flush(time.Second) {
+		t.Fatal("inspector Flush timed out")
+	}
+	entries := insp.Entries()
+	if len(entries) != 1 || !entries[0].Bypassed {
+		t.Fatalf("expected 1 bypassed entry recorded, got %+v", entries)
 	}
 }

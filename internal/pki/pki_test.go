@@ -3,6 +3,7 @@ package pki_test
 import (
 	"crypto/tls"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"errors"
 	"io"
 	"net"
@@ -332,4 +333,109 @@ func TestPKIValidationErrors(t *testing.T) {
 	if _, err := bundle.IssueExpiredClient("expired-2"); err != nil {
 		t.Fatalf("IssueExpiredClient: %v", err)
 	}
+}
+
+func TestPKIHardenings(t *testing.T) {
+	caCert, caKey, _, _, err := pki.GenerateCA()
+	if err != nil {
+		t.Fatalf("GenerateCA: %v", err)
+	}
+
+	now := time.Now().UTC()
+
+	invalidCNs := []struct {
+		name string
+		cn   string
+	}{
+		{name: "nul byte", cn: "node\x00evil"},
+		{name: "newline", cn: "node\nevil"},
+		{name: "carriage return", cn: "node\revil"},
+		{name: "escape char", cn: "node\x1bevil"},
+		{name: "del char", cn: "node\x7fevil"},
+		{name: "leading space", cn: " node"},
+		{name: "trailing space", cn: "node "},
+		{name: "leading tab", cn: "\tnode"},
+		{name: "trailing newline", cn: "node\n"},
+	}
+
+	for _, tc := range invalidCNs {
+		t.Run("IssueCert/"+tc.name, func(t *testing.T) {
+			_, err := pki.IssueCert(caCert, caKey, tc.cn, "client", nil, now, now.Add(pki.CertValidity))
+			if !errors.Is(err, pki.ErrInvalidCN) {
+				t.Fatalf("IssueCert(%q) err = %v, want ErrInvalidCN", tc.cn, err)
+			}
+		})
+
+		t.Run("ExtractClientCN/"+tc.name, func(t *testing.T) {
+			state := tls.ConnectionState{
+				VerifiedChains: [][]*x509.Certificate{
+					{{Subject: pkix.Name{CommonName: tc.cn}}},
+				},
+			}
+			_, err := pki.ExtractClientCN(state)
+			if !errors.Is(err, pki.ErrInvalidCN) {
+				t.Fatalf("ExtractClientCN(%q) err = %v, want ErrInvalidCN", tc.cn, err)
+			}
+		})
+	}
+
+	t.Run("ExtractClientCN/whitespace-only", func(t *testing.T) {
+		state := tls.ConnectionState{
+			VerifiedChains: [][]*x509.Certificate{
+				{{Subject: pkix.Name{CommonName: "   "}}},
+			},
+		}
+		if _, err := pki.ExtractClientCN(state); !errors.Is(err, pki.ErrEmptyCN) {
+			t.Fatalf("ExtractClientCN(\"   \") err = %v, want ErrEmptyCN", err)
+		}
+	})
+
+	t.Run("IssueCert/invalid validity", func(t *testing.T) {
+		if _, err := pki.IssueCert(caCert, caKey, "node", "client", nil, now, now); !errors.Is(err, pki.ErrInvalidValidity) {
+			t.Fatalf("equal notBefore/notAfter err = %v, want ErrInvalidValidity", err)
+		}
+		if _, err := pki.IssueCert(caCert, caKey, "node", "client", nil, now, now.Add(-time.Minute)); !errors.Is(err, pki.ErrInvalidValidity) {
+			t.Fatalf("notAfter before notBefore err = %v, want ErrInvalidValidity", err)
+		}
+		// Expired cert with notAfter > notBefore remains allowed.
+		if _, err := pki.IssueCert(caCert, caKey, "expired-node", "client", nil, now.Add(-2*time.Hour), now.Add(-time.Hour)); err != nil {
+			t.Fatalf("valid expired window unexpected err: %v", err)
+		}
+	})
+
+	t.Run("KeyFilePermissionsEnforcedOnOverwrite", func(t *testing.T) {
+		caDir := filepath.Join(t.TempDir(), "pki")
+		if err := os.MkdirAll(caDir, 0o700); err != nil {
+			t.Fatalf("MkdirAll: %v", err)
+		}
+		caKeyPath := filepath.Join(caDir, "ca.key")
+		if err := os.WriteFile(caKeyPath, []byte("stale"), 0o644); err != nil {
+			t.Fatalf("seed ca.key: %v", err)
+		}
+		if err := pki.InitCA(caDir); err != nil {
+			t.Fatalf("InitCA: %v", err)
+		}
+		info, err := os.Stat(caKeyPath)
+		if err != nil {
+			t.Fatalf("stat ca.key: %v", err)
+		}
+		if info.Mode().Perm() != 0o600 {
+			t.Fatalf("ca.key perm = %o, want 0600", info.Mode().Perm())
+		}
+
+		clientKeyPath := filepath.Join(caDir, "edge.key")
+		if err := os.WriteFile(clientKeyPath, []byte("stale"), 0o644); err != nil {
+			t.Fatalf("seed edge.key: %v", err)
+		}
+		if _, _, err := pki.IssueCertFiles(caDir, "edge", "client", nil, caDir); err != nil {
+			t.Fatalf("IssueCertFiles: %v", err)
+		}
+		cinfo, err := os.Stat(clientKeyPath)
+		if err != nil {
+			t.Fatalf("stat edge.key: %v", err)
+		}
+		if cinfo.Mode().Perm() != 0o600 {
+			t.Fatalf("edge.key perm = %o, want 0600", cinfo.Mode().Perm())
+		}
+	})
 }

@@ -480,8 +480,11 @@ func TestNewL7ReverseProxyErrorHandlers(t *testing.T) {
 	if err := json.NewDecoder(resp.Body).Decode(&errBody); err != nil {
 		t.Fatalf("decode error JSON: %v", err)
 	}
-	if errBody.Error != "bad_gateway" || !strings.Contains(errBody.Message, "stream dial failed") {
+	if errBody.Error != "bad_gateway" || errBody.Message != "upstream tunnel unavailable" {
 		t.Fatalf("unexpected error JSON: %+v", errBody)
+	}
+	if strings.Contains(errBody.Message, "stream dial failed") {
+		t.Fatalf("internal error leaked in bad gateway message: %q", errBody.Message)
 	}
 
 	var called bool
@@ -500,5 +503,87 @@ func TestNewL7ReverseProxyErrorHandlers(t *testing.T) {
 
 	if !called || resp2.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("custom error handler not invoked properly: called=%v status=%d", called, resp2.StatusCode)
+	}
+}
+
+func TestL7ReverseProxyStripsUntrustedXFF(t *testing.T) {
+	t.Parallel()
+
+	gotXFF := make(chan string, 1)
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotXFF <- strings.Join(r.Header.Values("X-Forwarded-For"), ", ")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer backend.Close()
+
+	backendAddr := backend.Listener.Addr().String()
+	rp, transport := NewL7ReverseProxy(func(ctx context.Context) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "tcp", backendAddr)
+	}, nil)
+	defer transport.CloseIdleConnections()
+
+	req := httptest.NewRequest(http.MethodGet, "http://api.localhost/", nil)
+	req.RemoteAddr = "203.0.113.5:54321"
+	req.Header.Set("X-Forwarded-For", "127.0.0.1")
+
+	rec := httptest.NewRecorder()
+	rp.ServeHTTP(rec, req)
+	resp := rec.Result()
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	xff := <-gotXFF
+	if xff != "203.0.113.5" {
+		t.Fatalf("X-Forwarded-For = %q, want %q (untrusted header must be stripped)", xff, "203.0.113.5")
+	}
+}
+
+func TestIsValidSubdomain(t *testing.T) {
+	t.Parallel()
+
+	label63 := strings.Repeat("a", 63)
+	label64 := strings.Repeat("a", 64)
+	valid253 := strings.Join([]string{
+		strings.Repeat("a", 63),
+		strings.Repeat("b", 63),
+		strings.Repeat("c", 63),
+		strings.Repeat("d", 61),
+	}, ".") // 63+1+63+1+63+1+61 = 253
+	invalid254 := valid253 + "e"
+
+	tests := []struct {
+		name string
+		sub  string
+		want bool
+	}{
+		{name: "simple", sub: "api", want: true},
+		{name: "alphanumeric and hyphen", sub: "core-api-2", want: true},
+		{name: "multi-label", sub: "v1.core-api", want: true},
+		{name: "63 byte label", sub: label63, want: true},
+		{name: "253 byte total", sub: valid253, want: true},
+		{name: "empty", sub: "", want: false},
+		{name: "escape control char", sub: "api\x1bevil", want: false},
+		{name: "nul control char", sub: "api\x00", want: false},
+		{name: "at sign", sub: "user@evil", want: false},
+		{name: "wildcard star", sub: "*", want: false},
+		{name: "label > 63 bytes", sub: label64, want: false},
+		{name: "total > 253 bytes", sub: invalid254, want: false},
+		{name: "leading hyphen", sub: "-api", want: false},
+		{name: "trailing hyphen", sub: "api-", want: false},
+		{name: "label leading hyphen", sub: "v1.-api", want: false},
+		{name: "label trailing hyphen", sub: "v1.api-", want: false},
+		{name: "empty label", sub: "a..b", want: false},
+		{name: "uppercase rejected", sub: "API", want: false},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := IsValidSubdomain(tc.sub); got != tc.want {
+				t.Fatalf("IsValidSubdomain(%q) = %v, want %v", tc.sub, got, tc.want)
+			}
+		})
 	}
 }

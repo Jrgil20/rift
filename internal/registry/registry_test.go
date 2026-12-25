@@ -542,3 +542,127 @@ func TestConcurrentTakeoverAndForeignCollisionStress(t *testing.T) {
 		}
 	}
 }
+
+func TestRegisterWithCheckConcurrentMaxTunnels(t *testing.T) {
+	reg := New()
+	defer func() {
+		if err := reg.Close(); err != nil {
+			t.Fatalf("Close() error = %v", err)
+		}
+	}()
+
+	const numGoroutines = 20
+	const maxTunnels = 1
+	errMaxTunnels := errors.New("max tunnels exceeded")
+
+	var (
+		succeeded atomic.Int32
+		rejected  atomic.Int32
+		otherErr  atomic.Int32
+		wg        sync.WaitGroup
+	)
+	start := make(chan struct{})
+	wg.Add(numGoroutines)
+
+	for i := range numGoroutines {
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+
+			_, _, _, err := reg.RegisterWithCheck(Entry{
+				Key:       HTTPKey(fmt.Sprintf("app-%d", idx)),
+				CN:        "client-a",
+				Mode:      "http",
+				Subdomain: fmt.Sprintf("app-%d", idx),
+				Session:   newSpyCloser(),
+			}, func(activeForCN int) error {
+				if activeForCN >= maxTunnels {
+					return errMaxTunnels
+				}
+				return nil
+			})
+			switch {
+			case err == nil:
+				succeeded.Add(1)
+			case errors.Is(err, errMaxTunnels):
+				rejected.Add(1)
+			default:
+				otherErr.Add(1)
+				t.Errorf("unexpected RegisterWithCheck error: %v", err)
+			}
+		}(i)
+	}
+
+	close(start)
+	wg.Wait()
+
+	if got := succeeded.Load(); got != 1 {
+		t.Fatalf("succeeded = %d, want 1 (zero TOCTOU bypass)", got)
+	}
+	if got := rejected.Load(); got != numGoroutines-1 {
+		t.Fatalf("rejected = %d, want %d", got, numGoroutines-1)
+	}
+	if got := otherErr.Load(); got != 0 {
+		t.Fatalf("unexpected errors = %d, want 0", got)
+	}
+	if got := reg.CountByCN("client-a"); got != 1 {
+		t.Fatalf("CountByCN(client-a) = %d, want 1", got)
+	}
+}
+
+func TestRegisterWithCheckTakeoverAndCollision(t *testing.T) {
+	reg := New()
+	defer func() {
+		if err := reg.Close(); err != nil {
+			t.Fatalf("Close() error = %v", err)
+		}
+	}()
+
+	errQuota := errors.New("quota exceeded")
+	checkMax1 := func(activeForCN int) error {
+		if activeForCN >= 1 {
+			return errQuota
+		}
+		return nil
+	}
+
+	// Register first key.
+	sid1, takeover, _, err := reg.RegisterWithCheck(Entry{
+		Key:     HTTPKey("api"),
+		CN:      "owner",
+		Mode:    "http",
+		Session: newSpyCloser(),
+	}, checkMax1)
+	if err != nil || takeover || sid1 == "" {
+		t.Fatalf("initial RegisterWithCheck failed: sid=%q takeover=%v err=%v", sid1, takeover, err)
+	}
+
+	// Foreign CN collision must return ErrResourceInUse before calling check.
+	checkCalled := false
+	_, _, _, err = reg.RegisterWithCheck(Entry{
+		Key:     HTTPKey("api"),
+		CN:      "foreign",
+		Mode:    "http",
+		Session: newSpyCloser(),
+	}, func(int) error {
+		checkCalled = true
+		return errQuota
+	})
+	if !errors.Is(err, ErrResourceInUse) {
+		t.Fatalf("foreign collision error = %v, want %v", err, ErrResourceInUse)
+	}
+	if checkCalled {
+		t.Fatal("check callback should not be called when foreign CN collision occurs")
+	}
+
+	// Same-CN takeover of the same key sees activeForCN=0 (excluding entry.Key) and succeeds.
+	sid2, takeover, evicted, err := reg.RegisterWithCheck(Entry{
+		Key:     HTTPKey("api"),
+		CN:      "owner",
+		Mode:    "http",
+		Session: newSpyCloser(),
+	}, checkMax1)
+	if err != nil || !takeover || evicted == nil || evicted.SessionID != sid1 || sid2 == sid1 {
+		t.Fatalf("takeover RegisterWithCheck failed: sid2=%q takeover=%v evicted=%+v err=%v", sid2, takeover, evicted, err)
+	}
+}

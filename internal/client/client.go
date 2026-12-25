@@ -58,20 +58,21 @@ type StatusEvent struct {
 
 // Config configures a rift tunnel Client.
 type Config struct {
-	ServerAddr     string
-	LocalAddr      string
-	Mode           string // "tcp" or "http"
-	Subdomain      string // for "http"
-	RemotePort     int    // for "tcp"; 0 = ephemeral
-	TLSConfig      *tls.Config
-	MuxOptions     mux.Options
-	DialContext    DialFunc
-	Inspector      *inspector.Inspector
-	OnStatus       func(StatusEvent)
-	InitialBackoff time.Duration
-	MaxBackoff     time.Duration
-	MetricsAddr    string
-	Logger         *slog.Logger
+	ServerAddr             string
+	LocalAddr              string
+	Mode                   string // "tcp" or "http"
+	Subdomain              string // for "http"
+	RemotePort             int    // for "tcp"; 0 = ephemeral
+	TLSConfig              *tls.Config
+	MuxOptions             mux.Options
+	DialContext            DialFunc
+	Inspector              *inspector.Inspector
+	DisableHeaderRedaction bool
+	OnStatus               func(StatusEvent)
+	InitialBackoff         time.Duration
+	MaxBackoff             time.Duration
+	MetricsAddr            string
+	Logger                 *slog.Logger
 }
 
 // Client manages the mTLS + yamux control session, reconnection loop,

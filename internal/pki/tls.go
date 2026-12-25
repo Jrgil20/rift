@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 )
 
 func parseCAPool(caPEM []byte) (*x509.CertPool, error) {
@@ -99,8 +98,8 @@ func ExtractClientCN(state tls.ConnectionState) (string, error) {
 		return "", fmt.Errorf("%w: no verified client certificate chain", ErrEmptyCN)
 	}
 	cn := state.VerifiedChains[0][0].Subject.CommonName
-	if strings.TrimSpace(cn) == "" {
-		return "", ErrEmptyCN
+	if err := validateCN(cn); err != nil {
+		return "", err
 	}
 	return cn, nil
 }

@@ -8,8 +8,8 @@ Fuentes de verdad: [`SPEC.md`](SPEC.md), [`PLAN.md`](PLAN.md) y [`docs/adr/`](do
 1. **Alcance por fase:** Implementar exclusivamente la fase solicitada de [`PLAN.md`](PLAN.md). No adelantar ni modificar alcance de fases futuras.
 2. **Dependencias estrictamente acotadas:** Priorizar biblioteca estándar de Go. Únicas dependencias externas autorizadas:
    - `github.com/hashicorp/yamux`
-   - `github.com/charmbracelet/bubbletea`
-   - `github.com/charmbracelet/lipgloss`
+   - `charm.land/bubbletea/v2`
+   - `charm.land/lipgloss/v2`
    - `gopkg.in/yaml.v3`
    - `go.uber.org/goleak` (solo en tests)
 

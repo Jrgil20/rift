@@ -67,6 +67,12 @@ func New() *Registry {
 // and returns takeover=true along with a copy of the evicted entry.
 // If the key is held by a different CN, Register returns ErrResourceInUse.
 func (r *Registry) Register(entry Entry) (sessionID string, takeover bool, evicted *Entry, err error) {
+	return r.RegisterWithCheck(entry, nil)
+}
+
+// RegisterWithCheck atomically validates an optional check callback against the CN's active
+// tunnel count (excluding entry.Key) and registers entry under the same registry lock.
+func (r *Registry) RegisterWithCheck(entry Entry, check func(activeForCN int) error) (sessionID string, takeover bool, evicted *Entry, err error) {
 	if entry.Key == "" || entry.CN == "" {
 		return "", false, nil, ErrInvalidEntry
 	}
@@ -83,15 +89,27 @@ func (r *Registry) Register(entry Entry) (sessionID string, takeover bool, evict
 		return "", false, nil, ErrRegistryClosed
 	}
 
+	existing, ok := r.entries[entry.Key]
+	if ok && existing.CN != entry.CN {
+		return "", false, nil, ErrResourceInUse
+	}
+
+	if check != nil {
+		activeForCN := 0
+		for _, e := range r.entries {
+			if e.CN == entry.CN && e.Key != entry.Key {
+				activeForCN++
+			}
+		}
+		if err := check(activeForCN); err != nil {
+			return "", false, nil, err
+		}
+	}
+
 	entry.SessionID = sid
 	entry.CreatedAt = time.Now()
 
-	existing, ok := r.entries[entry.Key]
 	if ok {
-		if existing.CN != entry.CN {
-			return "", false, nil, ErrResourceInUse
-		}
-
 		prev := existing
 		if entry.ListenerCloser == nil && prev.ListenerCloser != nil {
 			entry.ListenerCloser = prev.ListenerCloser

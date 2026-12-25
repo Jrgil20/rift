@@ -1,7 +1,7 @@
 # Dossier de Revisión de Planes (Pre-Fase 0) — rift
 
 - **Fecha:** 2026-12-25
-- **Estado:** Listo para revisión (sin código Go implementado ni commits en `main`)
+- **Estado:** Cerrado — Fases 0–7 implementadas, auditoría adversarial aplicada y decisiones registradas en [`SPEC.md` §9](../SPEC.md#9-decisiones-cerradas-y-endurecimiento-aplicado)
 - **Alcance revisado:** [`SPEC.md`](../SPEC.md), [`PLAN.md`](../PLAN.md), [`AGENTS.md`](../AGENTS.md), [`docs/adr/`](adr/README.md) (ADR-0001 a ADR-0006) y [`.agents/skills.json`](../.agents/skills.json)
 
 Este documento concentra todo lo necesario para revisar y aprobar la arquitectura, los contratos y el plan de ejecución **antes** de escribir la primera línea de código de la Fase 0.

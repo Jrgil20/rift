@@ -58,7 +58,7 @@ func Replay(ctx context.Context, localAddr string, entry Entry, insp *Inspector)
 	}
 
 	tr := &http.Transport{
-		Proxy:                 http.ProxyFromEnvironment,
+		Proxy:                 nil,
 		DialContext:           (&net.Dialer{Timeout: 10 * time.Second}).DialContext,
 		ForceAttemptHTTP2:     true,
 		TLSHandshakeTimeout:   10 * time.Second,
@@ -70,6 +70,9 @@ func Replay(ctx context.Context, localAddr string, entry Entry, insp *Inspector)
 	client := &http.Client{
 		Timeout:   DefaultReplayTimeout,
 		Transport: tr,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
 	}
 
 	start := time.Now()
@@ -82,13 +85,8 @@ func Replay(ctx context.Context, localAddr string, entry Entry, insp *Inspector)
 	respBuf := NewBoundedBuffer(MaxBodyCapture)
 	var bytesOut int64
 	if bypassed {
-		n, copyErr := io.Copy(io.Discard, resp.Body)
-		bytesOut = n
-		if closeErr := resp.Body.Close(); closeErr != nil && copyErr == nil {
+		if closeErr := resp.Body.Close(); closeErr != nil {
 			return Entry{}, fmt.Errorf("inspector: close replay response body: %w", closeErr)
-		}
-		if copyErr != nil {
-			return Entry{}, fmt.Errorf("inspector: drain replay response body: %w", copyErr)
 		}
 	} else {
 		_, copyErr := io.Copy(respBuf, resp.Body)
@@ -123,8 +121,8 @@ func Replay(ctx context.Context, localAddr string, entry Entry, insp *Inspector)
 		Duration:      duration,
 		BytesIn:       int64(len(entry.ReqBody)),
 		BytesOut:      bytesOut,
-		ReqHeaders:    req.Header.Clone(),
-		RespHeaders:   resp.Header.Clone(),
+		ReqHeaders:    CapHeaders(req.Header, MaxHeaderCapture),
+		RespHeaders:   CapHeaders(resp.Header, MaxHeaderCapture),
 		ReqBody:       reqBodyCopy,
 		RespBody:      respBuf.Bytes(),
 		ReqTruncated:  entry.ReqTruncated,

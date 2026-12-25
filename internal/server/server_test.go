@@ -7,12 +7,14 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -662,4 +664,279 @@ rules:
 	_ = sess1.Close()
 	_ = ctrl2.Close()
 	_ = sess2.Close()
+}
+
+func TestServerConcurrentMaxTunnelsRace(t *testing.T) {
+	runRace := func(t *testing.T, mode string) {
+		t.Helper()
+
+		bundle, srvTLS := mustBundleAndServerTLS(t, "racer")
+		engine, err := acl.Parse([]byte(`
+rules:
+  - cn: "racer"
+    allowed_subdomains: ["app-*"]
+    allowed_tcp_ports: [0]
+    max_tunnels: 1
+`))
+		if err != nil {
+			t.Fatalf("acl.Parse: %v", err)
+		}
+
+		srv, err := New(Config{
+			ControlAddr: "127.0.0.1:0",
+			HTTPAddr:    "127.0.0.1:0",
+			ACL:         engine,
+			TLSConfig:   srvTLS,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if err := srv.Start(context.Background()); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer func() {
+			shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := srv.Shutdown(shutCtx); err != nil {
+				t.Errorf("Shutdown: %v", err)
+			}
+		}()
+
+		const racers = 16
+		type clientConn struct {
+			sess *yamux.Session
+			ctrl net.Conn
+		}
+		conns := make([]clientConn, racers)
+		for i := range racers {
+			sess, ctrl := dialControlClient(t, srv.ControlAddr(), bundle, "racer")
+			conns[i] = clientConn{sess: sess, ctrl: ctrl}
+		}
+		defer func() {
+			for _, c := range conns {
+				_ = c.ctrl.Close()
+				_ = c.sess.Close()
+			}
+		}()
+
+		var (
+			succeeded  atomic.Int32
+			maxTunnels atomic.Int32
+			wg         sync.WaitGroup
+		)
+		start := make(chan struct{})
+		wg.Add(racers)
+
+		for i := range racers {
+			go func(idx int, c clientConn) {
+				defer wg.Done()
+				<-start
+
+				req := protocol.RegisterReq{Mode: mode}
+				if mode == "http" {
+					req.Subdomain = fmt.Sprintf("app-%d", idx)
+				} else {
+					req.RemotePort = 0
+				}
+
+				if err := protocol.WriteFrame(c.ctrl, protocol.MsgRegisterReq, req); err != nil {
+					t.Errorf("WriteFrame(%d): %v", idx, err)
+					return
+				}
+				msgType, payload, err := protocol.ReadFrame(c.ctrl)
+				if err != nil {
+					t.Errorf("ReadFrame(%d): %v", idx, err)
+					return
+				}
+				if msgType != protocol.MsgRegisterResp {
+					t.Errorf("msgType(%d) = 0x%02x, want MsgRegisterResp", idx, msgType)
+					return
+				}
+				resp, err := protocol.Decode[protocol.RegisterResp](payload)
+				if err != nil {
+					t.Errorf("Decode(%d): %v", idx, err)
+					return
+				}
+				if resp.OK {
+					succeeded.Add(1)
+					return
+				}
+				if resp.ErrorCode == protocol.ErrCodeMaxTunnels {
+					maxTunnels.Add(1)
+					return
+				}
+				t.Errorf("unexpected error resp(%d): %+v", idx, resp)
+			}(i, conns[i])
+		}
+
+		close(start)
+		wg.Wait()
+
+		if got := succeeded.Load(); got != 1 {
+			t.Fatalf("%s succeeded = %d, want 1", mode, got)
+		}
+		if got := maxTunnels.Load(); got != racers-1 {
+			t.Fatalf("%s ERR_MAX_TUNNELS = %d, want %d", mode, got, racers-1)
+		}
+	}
+
+	t.Run("http", func(t *testing.T) {
+		runRace(t, "http")
+	})
+	t.Run("tcp_ephemeral", func(t *testing.T) {
+		runRace(t, "tcp")
+	})
+}
+
+func TestServerAcceptStreamTimeout(t *testing.T) {
+	bundle, srvTLS := mustBundleAndServerTLS(t, "staller")
+
+	srv, err := New(Config{
+		ControlAddr:     "127.0.0.1:0",
+		RegisterTimeout: 150 * time.Millisecond,
+		TLSConfig:       srvTLS,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := srv.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(shutCtx); err != nil {
+			t.Fatalf("Shutdown: %v", err)
+		}
+	}()
+
+	pair := bundle.Clients["staller"]
+	cliTLS, err := pki.ClientTLSConfig(bundle.CAPEM, pair.CertPEM, pair.KeyPEM, "localhost")
+	if err != nil {
+		t.Fatalf("ClientTLSConfig: %v", err)
+	}
+
+	dialer := &net.Dialer{Timeout: 3 * time.Second}
+	tlsConn, err := tls.DialWithDialer(dialer, "tcp", srv.ControlAddr(), cliTLS)
+	if err != nil {
+		t.Fatalf("tls.Dial: %v", err)
+	}
+
+	opts := mux.DefaultOptions()
+	opts.KeepAliveInterval = 5 * time.Second
+	session, err := mux.NewClient(tlsConn, opts)
+	if err != nil {
+		_ = tlsConn.Close()
+		t.Fatalf("mux.NewClient: %v", err)
+	}
+	defer func() { _ = session.Close() }()
+
+	// Intentionally do NOT open Stream 1 (RegisterReq); server must close session after RegisterTimeout.
+	start := time.Now()
+	select {
+	case <-session.CloseChan():
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for server to close stalled yamux session")
+	}
+	elapsed := time.Since(start)
+	if elapsed < 100*time.Millisecond || elapsed > 1500*time.Millisecond {
+		t.Fatalf("stalled session closed after %v, expected shortly after 150ms", elapsed)
+	}
+}
+
+func TestServerPprofRequiresLoopback(t *testing.T) {
+	_, srvTLS := mustBundleAndServerTLS(t, "client-a")
+
+	rejectedAddrs := []string{
+		"0.0.0.0:9090",
+		":9090",
+		"[::]:9090",
+		"192.168.1.50:9090",
+		"example.com:9090",
+		"not-a-host-port",
+	}
+	for _, addr := range rejectedAddrs {
+		t.Run("reject/"+addr, func(t *testing.T) {
+			_, err := New(Config{
+				ControlAddr: "127.0.0.1:0",
+				MetricsAddr: addr,
+				EnablePprof: true,
+				TLSConfig:   srvTLS,
+			})
+			if !errors.Is(err, ErrInvalidConfig) {
+				t.Fatalf("New(MetricsAddr=%q, EnablePprof=true) error = %v, want %v", addr, err, ErrInvalidConfig)
+			}
+		})
+	}
+
+	allowedAddrs := []string{
+		"127.0.0.1:0",
+		"[::1]:0",
+		"localhost:0",
+	}
+	for _, addr := range allowedAddrs {
+		t.Run("allow/"+addr, func(t *testing.T) {
+			srv, err := New(Config{
+				ControlAddr: "127.0.0.1:0",
+				MetricsAddr: addr,
+				EnablePprof: true,
+				TLSConfig:   srvTLS,
+			})
+			if err != nil {
+				t.Fatalf("New(MetricsAddr=%q, EnablePprof=true) unexpected error = %v", addr, err)
+			}
+			_ = srv.Shutdown(context.Background())
+		})
+	}
+
+	// Non-loopback MetricsAddr is allowed when EnablePprof is false.
+	srv, err := New(Config{
+		ControlAddr: "127.0.0.1:0",
+		MetricsAddr: "0.0.0.0:9090",
+		EnablePprof: false,
+		TLSConfig:   srvTLS,
+	})
+	if err != nil {
+		t.Fatalf("New(MetricsAddr=0.0.0.0:9090, EnablePprof=false) unexpected error = %v", err)
+	}
+	_ = srv.Shutdown(context.Background())
+}
+
+func TestIsValidSubdomainRFC1123(t *testing.T) {
+	label63 := strings.Repeat("a", 63)
+	label64 := strings.Repeat("a", 64)
+	max253 := label63 + "." + label63 + "." + label63 + "." + strings.Repeat("b", 61)
+	over254 := label63 + "." + label63 + "." + label63 + "." + strings.Repeat("b", 62)
+
+	cases := []struct {
+		sub  string
+		want bool
+	}{
+		{sub: "a", want: true},
+		{sub: "0", want: true},
+		{sub: "api", want: true},
+		{sub: "web-1", want: true},
+		{sub: "v1.api-2", want: true},
+		{sub: label63, want: true},
+		{sub: max253, want: true},
+		{sub: "", want: false},
+		{sub: "-api", want: false},
+		{sub: "api-", want: false},
+		{sub: "v1.-api", want: false},
+		{sub: ".api", want: false},
+		{sub: "api.", want: false},
+		{sub: "a..b", want: false},
+		{sub: "api_v1", want: false},
+		{sub: "API", want: false},
+		{sub: "api/v1", want: false},
+		{sub: "api:8080", want: false},
+		{sub: label64, want: false},
+		{sub: over254, want: false},
+	}
+
+	for _, tc := range cases {
+		if got := isValidSubdomain(tc.sub); got != tc.want {
+			t.Errorf("isValidSubdomain(%q) = %v, want %v", tc.sub, got, tc.want)
+		}
+	}
 }

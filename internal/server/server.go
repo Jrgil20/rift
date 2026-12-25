@@ -16,7 +16,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-	"unicode"
 
 	"github.com/Jrgil20/rift/internal/acl"
 	"github.com/Jrgil20/rift/internal/mux"
@@ -33,7 +32,7 @@ const (
 	defaultReadHeaderTimeout = 5 * time.Second
 	defaultIdleTimeout       = 60 * time.Second
 	handshakeTimeout         = 10 * time.Second
-	registerTimeout          = 10 * time.Second
+	defaultRegisterTimeout   = 10 * time.Second
 	shutdownNoticeTimeout    = 200 * time.Millisecond
 )
 
@@ -57,6 +56,7 @@ type Config struct {
 	MuxOptions        mux.Options
 	ReadHeaderTimeout time.Duration
 	IdleTimeout       time.Duration
+	RegisterTimeout   time.Duration
 	MetricsAddr       string
 	EnablePprof       bool
 	Logger            *slog.Logger
@@ -147,6 +147,11 @@ func New(cfg Config) (*Server, error) {
 	if cfg.TLSConfig == nil {
 		return nil, fmt.Errorf("%w: TLSConfig is required", ErrInvalidConfig)
 	}
+	if cfg.EnablePprof && strings.TrimSpace(cfg.MetricsAddr) != "" {
+		if !isLoopbackAddr(cfg.MetricsAddr) {
+			return nil, fmt.Errorf("%w: refusing to expose /debug/pprof/ on non-loopback MetricsAddr %q", ErrInvalidConfig, cfg.MetricsAddr)
+		}
+	}
 
 	normalized := cfg
 	normalized.TLSConfig = cfg.TLSConfig.Clone()
@@ -164,6 +169,9 @@ func New(cfg Config) (*Server, error) {
 	}
 	if normalized.IdleTimeout <= 0 {
 		normalized.IdleTimeout = defaultIdleTimeout
+	}
+	if normalized.RegisterTimeout <= 0 {
+		normalized.RegisterTimeout = defaultRegisterTimeout
 	}
 	if normalized.Logger == nil {
 		normalized.Logger = slog.New(slog.NewJSONHandler(io.Discard, nil))
@@ -281,7 +289,7 @@ func (s *Server) Start(ctx context.Context) error {
 			defer s.watcherWG.Done()
 			select {
 			case <-ctx.Done():
-				_ = s.shutdown(context.Background(), true)
+				_ = s.shutdown(context.WithoutCancel(ctx), true)
 			case <-s.stopWatcherCh:
 			}
 		}()
@@ -494,7 +502,7 @@ func (s *Server) handleControlConn(rawConn net.Conn) {
 	})
 	defer stopClose()
 
-	ctrlStream, err := session.AcceptStream()
+	ctrlStream, err := acceptControlStream(session, s.cfg.RegisterTimeout)
 	if err != nil {
 		if s.ctx.Err() == nil {
 			s.logger.Debug("accept control stream failed", "cn", cn, "error", err)
@@ -503,7 +511,7 @@ func (s *Server) handleControlConn(rawConn net.Conn) {
 	}
 	defer func() { _ = ctrlStream.Close() }()
 
-	if err := ctrlStream.SetReadDeadline(time.Now().Add(registerTimeout)); err != nil {
+	if err := ctrlStream.SetReadDeadline(time.Now().Add(s.cfg.RegisterTimeout)); err != nil {
 		return
 	}
 	msgType, payload, err := protocol.ReadFrame(ctrlStream)
@@ -540,6 +548,15 @@ func (s *Server) handleControlConn(rawConn net.Conn) {
 	}
 }
 
+func acceptControlStream(session *yamux.Session, timeout time.Duration) (net.Conn, error) {
+	timer := time.AfterFunc(timeout, func() {
+		_ = session.Close()
+	})
+	defer timer.Stop()
+
+	return session.AcceptStream()
+}
+
 func (s *Server) handleHTTPTunnel(cn string, req protocol.RegisterReq, session *yamux.Session, cc *ctrlConn) {
 	sub := strings.ToLower(strings.TrimSpace(req.Subdomain))
 	if !isValidSubdomain(sub) {
@@ -548,8 +565,7 @@ func (s *Server) handleHTTPTunnel(cn string, req protocol.RegisterReq, session *
 	}
 
 	key := registry.HTTPKey(sub)
-	activeTunnels := s.reg.CountByCNExcludingKey(cn, key)
-	if err := s.cfg.ACL.AllowHTTP(cn, sub, activeTunnels); err != nil {
+	if err := s.cfg.ACL.AllowHTTP(cn, sub, 0); err != nil {
 		s.logAndSendACLError(cc, cn, key, err)
 		return
 	}
@@ -568,7 +584,7 @@ func (s *Server) handleHTTPTunnel(cn string, req protocol.RegisterReq, session *
 		transport: transport,
 	}
 
-	sessionID, takeover, evicted, err := s.reg.Register(registry.Entry{
+	sessionID, takeover, evicted, err := s.reg.RegisterWithCheck(registry.Entry{
 		Key:       key,
 		CN:        cn,
 		Mode:      "http",
@@ -576,13 +592,11 @@ func (s *Server) handleHTTPTunnel(cn string, req protocol.RegisterReq, session *
 		Session:   session,
 		Opener:    ht,
 		Cancel:    tunnelCancel,
+	}, func(activeForCN int) error {
+		return s.cfg.ACL.AllowHTTP(cn, sub, activeForCN)
 	})
 	if err != nil {
-		if errors.Is(err, registry.ErrResourceInUse) {
-			s.sendRegisterError(cc, protocol.ErrCodeResourceInUse, err.Error())
-		} else {
-			s.sendRegisterError(cc, protocol.ErrCodeInternal, err.Error())
-		}
+		s.handleRegisterError(cc, cn, key, err)
 		return
 	}
 	defer func() {
@@ -607,7 +621,7 @@ func (s *Server) handleHTTPTunnel(cn string, req protocol.RegisterReq, session *
 		SessionID:        sessionID,
 		Takeover:         takeover,
 	}
-	if err := cc.writeFrame(protocol.MsgRegisterResp, resp, registerTimeout); err != nil {
+	if err := cc.writeFrame(protocol.MsgRegisterResp, resp, s.cfg.RegisterTimeout); err != nil {
 		return
 	}
 
@@ -633,8 +647,7 @@ func (s *Server) handleTCPTunnel(cn string, req protocol.RegisterReq, session *y
 	)
 
 	if req.RemotePort == 0 {
-		activeTunnels := s.reg.CountByCN(cn)
-		if err := s.cfg.ACL.AllowTCP(cn, 0, activeTunnels); err != nil {
+		if err := s.cfg.ACL.AllowTCP(cn, 0, 0); err != nil {
 			s.logAndSendACLError(cc, cn, "tcp:0", err)
 			return
 		}
@@ -655,22 +668,20 @@ func (s *Server) handleTCPTunnel(cn string, req protocol.RegisterReq, session *y
 
 		s.tcpMu.Lock()
 		var regErr error
-		sessionID, takeover, _, regErr = s.reg.Register(registry.Entry{
+		sessionID, takeover, _, regErr = s.reg.RegisterWithCheck(registry.Entry{
 			Key:     key,
 			CN:      cn,
 			Mode:    "tcp",
 			Port:    port,
 			Session: session,
 			Cancel:  tunnelCancel,
+		}, func(activeForCN int) error {
+			return s.cfg.ACL.AllowTCP(cn, 0, activeForCN)
 		})
 		if regErr != nil {
 			s.tcpMu.Unlock()
 			_ = ln.Close()
-			if errors.Is(regErr, registry.ErrResourceInUse) {
-				s.sendRegisterError(cc, protocol.ErrCodeResourceInUse, regErr.Error())
-			} else {
-				s.sendRegisterError(cc, protocol.ErrCodeInternal, regErr.Error())
-			}
+			s.handleRegisterError(cc, cn, key, regErr)
 			return
 		}
 
@@ -687,8 +698,7 @@ func (s *Server) handleTCPTunnel(cn string, req protocol.RegisterReq, session *y
 	} else {
 		port = req.RemotePort
 		key = registry.TCPKey(port)
-		activeTunnels := s.reg.CountByCNExcludingKey(cn, key)
-		if err := s.cfg.ACL.AllowTCP(cn, port, activeTunnels); err != nil {
+		if err := s.cfg.ACL.AllowTCP(cn, port, 0); err != nil {
 			s.logAndSendACLError(cc, cn, key, err)
 			return
 		}
@@ -703,21 +713,19 @@ func (s *Server) handleTCPTunnel(cn string, req protocol.RegisterReq, session *y
 			}
 
 			var regErr error
-			sessionID, takeover, _, regErr = s.reg.Register(registry.Entry{
+			sessionID, takeover, _, regErr = s.reg.RegisterWithCheck(registry.Entry{
 				Key:     key,
 				CN:      cn,
 				Mode:    "tcp",
 				Port:    port,
 				Session: session,
 				Cancel:  tunnelCancel,
+			}, func(activeForCN int) error {
+				return s.cfg.ACL.AllowTCP(cn, port, activeForCN)
 			})
 			if regErr != nil {
 				s.tcpMu.Unlock()
-				if errors.Is(regErr, registry.ErrResourceInUse) {
-					s.sendRegisterError(cc, protocol.ErrCodeResourceInUse, regErr.Error())
-				} else {
-					s.sendRegisterError(cc, protocol.ErrCodeInternal, regErr.Error())
-				}
+				s.handleRegisterError(cc, cn, key, regErr)
 				return
 			}
 
@@ -734,22 +742,20 @@ func (s *Server) handleTCPTunnel(cn string, req protocol.RegisterReq, session *y
 			}
 
 			var regErr error
-			sessionID, takeover, _, regErr = s.reg.Register(registry.Entry{
+			sessionID, takeover, _, regErr = s.reg.RegisterWithCheck(registry.Entry{
 				Key:     key,
 				CN:      cn,
 				Mode:    "tcp",
 				Port:    port,
 				Session: session,
 				Cancel:  tunnelCancel,
+			}, func(activeForCN int) error {
+				return s.cfg.ACL.AllowTCP(cn, port, activeForCN)
 			})
 			if regErr != nil {
 				s.tcpMu.Unlock()
 				_ = ln.Close()
-				if errors.Is(regErr, registry.ErrResourceInUse) {
-					s.sendRegisterError(cc, protocol.ErrCodeResourceInUse, regErr.Error())
-				} else {
-					s.sendRegisterError(cc, protocol.ErrCodeInternal, regErr.Error())
-				}
+				s.handleRegisterError(cc, cn, key, regErr)
 				return
 			}
 
@@ -796,7 +802,7 @@ func (s *Server) handleTCPTunnel(cn string, req protocol.RegisterReq, session *y
 		SessionID:        sessionID,
 		Takeover:         takeover,
 	}
-	if err := cc.writeFrame(protocol.MsgRegisterResp, resp, registerTimeout); err != nil {
+	if err := cc.writeFrame(protocol.MsgRegisterResp, resp, s.cfg.RegisterTimeout); err != nil {
 		return
 	}
 
@@ -860,9 +866,7 @@ func (s *Server) runControlLoop(tunnelCtx context.Context, cn, sessionID string,
 				s.logger.Warn("invalid ping payload", "cn", cn, "session_id", sessionID, "error", err)
 				return
 			}
-			if err := cc.writeFrame(protocol.MsgPong, protocol.Pong{
-				TimestampNS: ping.TimestampNS,
-			}, registerTimeout); err != nil {
+			if err := cc.writeFrame(protocol.MsgPong, protocol.Pong(ping), defaultRegisterTimeout); err != nil {
 				return
 			}
 		case protocol.MsgShutdownNotice:
@@ -938,6 +942,17 @@ func (s *Server) serveMetrics(w http.ResponseWriter, _ *http.Request) {
 	)
 }
 
+func (s *Server) handleRegisterError(cc *ctrlConn, cn, resource string, err error) {
+	switch {
+	case errors.Is(err, registry.ErrResourceInUse):
+		s.sendRegisterError(cc, protocol.ErrCodeResourceInUse, err.Error())
+	case errors.Is(err, acl.ErrUnauthorized), errors.Is(err, acl.ErrMaxTunnelsExceeded):
+		s.logAndSendACLError(cc, cn, resource, err)
+	default:
+		s.sendRegisterError(cc, protocol.ErrCodeInternal, err.Error())
+	}
+}
+
 func (s *Server) logAndSendACLError(cc *ctrlConn, cn, resource string, err error) {
 	errCode := protocol.ErrCodeUnauthorized
 	if errors.Is(err, acl.ErrMaxTunnelsExceeded) {
@@ -954,7 +969,7 @@ func (s *Server) sendRegisterError(cc *ctrlConn, code, msg string) {
 		OK:        false,
 		ErrorCode: code,
 		ErrorMsg:  msg,
-	}, registerTimeout)
+	}, s.cfg.RegisterTimeout)
 }
 
 func (s *Server) trackControlStream(sessionID string, cc *ctrlConn) {
@@ -987,18 +1002,34 @@ func (s *Server) bindHost() string {
 	return s.cfg.TCPBindHost
 }
 
-func isValidSubdomain(sub string) bool {
-	if sub == "" {
+func isLoopbackAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(addr))
+	if err != nil {
 		return false
 	}
-	for _, r := range sub {
-		if unicode.IsSpace(r) || r == '/' || r == '\\' || r == ':' {
-			return false
-		}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func isValidSubdomain(sub string) bool {
+	if len(sub) == 0 || len(sub) > 253 {
+		return false
 	}
 	for _, label := range strings.Split(sub, ".") {
-		if label == "" {
+		if len(label) < 1 || len(label) > 63 {
 			return false
+		}
+		if label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '-' {
+				return false
+			}
 		}
 	}
 	return true

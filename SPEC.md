@@ -344,17 +344,20 @@ type FaultConn struct {
 
 ---
 
-## 9. Discrepancias y Puntos por Confirmar
+## 9. Decisiones Cerradas y Endurecimiento Aplicado
 
-Al consolidar `01_SPEC_SDD_Arquitectura_y_Protocolo_rift` y `02_PLAN_Fases_Atomicas_y_Validacion_Agentes_rift` desde Google Drive se detectaron diferencias menores y detalles abiertos. No se modificó ninguna decisión en silencio; deben confirmarse antes de ejecutar la fase correspondiente:
+Todas las discrepancias entre `01_SPEC_SDD_Arquitectura_y_Protocolo_rift` y `02_PLAN_Fases_Atomicas_y_Validacion_Agentes_rift`, así como las decisiones operativas y de auditoría adversarial, quedaron cerradas y reflejadas en la implementación:
 
-| Tema | `SPEC.md` (fuente 01) | `PLAN.md` (fuente 02) | Impacto / Fase |
-| :--- | :--- | :--- | :--- |
-| Token bucket en `FaultConn` | Declara `rateLimiter *rate.Limiter` (paquete externo `golang.org/x/time/rate`) | §1 Regla 1 no lista `golang.org/x/time/rate` entre las dependencias permitidas | Fase 0 (implementar token bucket en stdlib o autorizar la dependencia) |
-| Streams concurrentes en integridad L4 | ≥ 10 streams concurrentes de ≥ 10 MB (§8.2) | 5 conexiones concurrentes de 10 MB (Gate F3) | Fase 3 |
-| `KeepAliveInterval` en tests | `100ms` (§5.1) | `150ms` (Gate F3) | Fase 3 |
-| Código HTTP para subdominio inexistente | `502 Bad Gateway` en JSON (§5.3) | `404/502` controlado (Gate F4) | Fase 4 |
-| Catálogo de `error_code` en `RegisterResp` | Solo define `ERR_UNAUTHORIZED` y `ERR_RESOURCE_IN_USE` | No detalla códigos adicionales (p. ej., modo inválido, subdominio inválido, límite `max_tunnels`) | Fase 2 |
-| `session_id` (UUIDv4) | Referencia UUIDv4 en §4.3 | Sin librería externa UUID listada | Fase 2 (generar con `crypto/rand` en stdlib) |
-| Flags de diagnóstico y defaults CLI | `--pprof` booleano sin dirección explícita; `--metrics-addr` en `serve` y `http` pero no en `tcp`; default de `--base-domain` no fijado | Igual | Fases 3–6 |
-| Versión mínima de Go en `go.mod` | No especificada (entorno actual: Go 1.24.3) | No especificada | Fase 0 |
+| Tema | Decisión Cerrada |
+| :--- | :--- |
+| Token bucket en `FaultConn` | Implementado en biblioteca estándar (sin `golang.org/x/time/rate`) |
+| Versión de Go y TUI | `go 1.26` en `go.mod`; migrado a `charm.land/bubbletea/v2` y `charm.land/lipgloss/v2` |
+| Catálogo de `error_code` en `RegisterResp` | `ERR_UNAUTHORIZED`, `ERR_RESOURCE_IN_USE`, `ERR_INVALID_REQUEST`, `ERR_MAX_TUNNELS`, `ERR_INTERNAL` |
+| `session_id` (UUIDv4) | Generado con `crypto/rand` en biblioteca estándar |
+| Integridad L4 y keepalive en tests | `10` streams concurrentes × `10 MB` (SHA-256) y `KeepAliveInterval: 100ms` / `ConnectionWriteTimeout: 200ms` |
+| Subdominio inexistente en L7 | `502 Bad Gateway` JSON (`{"error":"bad_gateway","message":"upstream tunnel unavailable"}` sin filtrar errores internos) |
+| Defaults CLI y `--pprof` seguro | `--control-addr 127.0.0.1:4443`, `--http-addr 127.0.0.1:8080`, `--base-domain localhost`, `--metrics-addr` en `serve`/`http`/`tcp`; `--pprof` exige `--metrics-addr` en loopback (`127.0.0.1`/`::1`/`localhost`) |
+| Redacción de cabeceras sensibles | Activa por defecto (`--redact-headers=true`): enmascara `Authorization`, `Proxy-Authorization`, `Cookie` y `Set-Cookie` en las capturas del inspector sin alterar el tráfico real del túnel |
+| `Ping`/`Pong` de aplicación | Soportado bajo demanda en Stream 1 sin emisor periódico; la detección de caída recae en el keepalive nativo de `yamux` |
+| `client_version` y `ShutdownNotice` | `client_version` es informativo (no bloquea el registro); ante `ShutdownNotice` o `SIGINT`/`SIGTERM` el extremo cierra listeners/sesiones y espera drenado acotado (`5s` en CLI) antes de salir con código `0` |
+| Endurecimiento de auditoría adversarial | Validación atómica de `max_tunnels` bajo mutex en `registry.RegisterWithCheck`; bloqueo de spoofing `X-Forwarded-For`; `Replay` sin redirecciones (`http.ErrUseLastResponse`) ni `HTTP_PROXY`; timeout en `AcceptStream`; tope de 64 KB de cabeceras; validación estricta RFC 1123 de subdominios y CN; sanitización ANSI en TUI |

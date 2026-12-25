@@ -373,3 +373,105 @@ func TestCalculateBackoffBounds(t *testing.T) {
 		})
 	}
 }
+
+func TestHTTPTapRedactsSensitiveHeadersByDefault(t *testing.T) {
+	var (
+		gotBackendAuth   string
+		gotBackendCookie string
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotBackendAuth = r.Header.Get("Authorization")
+		gotBackendCookie = r.Header.Get("Cookie")
+		w.Header().Set("Set-Cookie", "sid=supersecret; HttpOnly")
+		w.Header().Set("X-Public", "visible")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "ok")
+	}))
+	defer srv.Close()
+
+	insp := inspector.New(16, 64)
+	defer func() { _ = insp.Close() }()
+
+	localAddr := strings.TrimPrefix(srv.URL, "http://")
+	cli, err := New(Config{
+		ServerAddr: "127.0.0.1:8443",
+		LocalAddr:  localAddr,
+		Mode:       "http",
+		Subdomain:  "auth",
+		TLSConfig:  &tls.Config{MinVersion: tls.VersionTLS13},
+		Inspector:  insp,
+	})
+	if err != nil {
+		t.Fatalf("New client: %v", err)
+	}
+
+	peerConn, streamConn := net.Pipe()
+	defer func() { _ = peerConn.Close() }()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		defer func() { _ = streamConn.Close() }()
+		cli.handleHTTPTap(ctx, streamConn)
+	}()
+
+	req, err := http.NewRequest(http.MethodGet, "http://auth.localhost/me", nil)
+	if err != nil {
+		t.Fatalf("build request: %v", err)
+	}
+	req.Header.Set("Authorization", "Bearer real-jwt-token")
+	req.Header.Set("Cookie", "session=real-cookie")
+	req.Header.Set("X-Trace-Id", "trace-123")
+	req.Close = true
+	if err := req.Write(peerConn); err != nil {
+		t.Fatalf("write request: %v", err)
+	}
+
+	resp, err := http.ReadResponse(bufio.NewReader(peerConn), req)
+	if err != nil {
+		t.Fatalf("read response: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+	_ = peerConn.Close()
+	wg.Wait()
+
+	if gotBackendAuth != "Bearer real-jwt-token" {
+		t.Fatalf("backend Authorization = %q, want real header", gotBackendAuth)
+	}
+	if gotBackendCookie != "session=real-cookie" {
+		t.Fatalf("backend Cookie = %q, want real header", gotBackendCookie)
+	}
+	if resp.Header.Get("Set-Cookie") != "sid=supersecret; HttpOnly" {
+		t.Fatalf("downstream Set-Cookie = %q, want real header", resp.Header.Get("Set-Cookie"))
+	}
+
+	if !insp.Flush(time.Second) {
+		t.Fatalf("inspector flush timed out")
+	}
+	entries := insp.Entries()
+	if len(entries) != 1 {
+		t.Fatalf("expected 1 inspector entry, got %d", len(entries))
+	}
+	entry := entries[0]
+	if got := entry.ReqHeaders.Get("Authorization"); got != "[REDACTED]" {
+		t.Fatalf("captured ReqHeaders Authorization = %q, want [REDACTED]", got)
+	}
+	if got := entry.ReqHeaders.Get("Cookie"); got != "[REDACTED]" {
+		t.Fatalf("captured ReqHeaders Cookie = %q, want [REDACTED]", got)
+	}
+	if got := entry.ReqHeaders.Get("X-Trace-Id"); got != "trace-123" {
+		t.Fatalf("captured ReqHeaders X-Trace-Id = %q, want trace-123", got)
+	}
+	if got := entry.RespHeaders.Get("Set-Cookie"); got != "[REDACTED]" {
+		t.Fatalf("captured RespHeaders Set-Cookie = %q, want [REDACTED]", got)
+	}
+	if got := entry.RespHeaders.Get("X-Public"); got != "visible" {
+		t.Fatalf("captured RespHeaders X-Public = %q, want visible", got)
+	}
+}

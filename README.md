@@ -4,9 +4,9 @@ Túnel inverso L4/L7 multiplexado en Go empaquetado en un único binario estáti
 
 ## Stack
 
-- **Lenguaje:** Go `1.24.3` (binario único estático con `CGO_ENABLED=0`, sin libc/glibc).
+- **Lenguaje:** Go `1.26` (binario único estático con `CGO_ENABLED=0`, sin libc/glibc).
 - **Transporte y seguridad:** Biblioteca estándar (`net`, `net/http`, `crypto/tls`, `crypto/x509`, `crypto/ed25519`) + `github.com/hashicorp/yamux`.
-- **Interfaz y configuración:** `github.com/charmbracelet/bubbletea`, `github.com/charmbracelet/lipgloss`, `gopkg.in/yaml.v3`.
+- **Interfaz y configuración:** `charm.land/bubbletea/v2`, `charm.land/lipgloss/v2`, `gopkg.in/yaml.v3`.
 - **Pruebas:** `go test -race`, `go.uber.org/goleak`, simulador `FaultConn` en memoria (`internal/faultnet`) y script opcional `scripts/netem_stress.sh` (`tc netem`).
 
 ## Arquitectura

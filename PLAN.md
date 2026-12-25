@@ -12,8 +12,8 @@
 
 1. **Dependencias estrictamente acotadas:** Priorizar biblioteca estándar de Go (`net`, `net/http`, `crypto/tls`, `crypto/x509`, `crypto/ed25519`, `context`, `sync`, `log/slog`, `flag`, `testing`). Dependencias externas permitidas únicamente:
    - `github.com/hashicorp/yamux`
-   - `github.com/charmbracelet/bubbletea`
-   - `github.com/charmbracelet/lipgloss`
+   - `charm.land/bubbletea/v2`
+   - `charm.land/lipgloss/v2`
    - `gopkg.in/yaml.v3`
    - `go.uber.org/goleak` (solo en tests)
 

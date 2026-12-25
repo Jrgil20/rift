@@ -16,3 +16,19 @@ El formato sigue [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y l
 - **Fase 5 — Inspector L7 y modo `--headless`:** `internal/inspector` (ring buffer 500×64 KB, truncado transparente, bypass WS/SSE, canal acotado no bloqueante con `dropped_events`, Replay contra target local), tap L7 en `internal/client` y endpoints `/metrics` y `/debug/pprof/`.
 - **Fase 6 — TUI Bubble Tea e integración CLI:** `internal/tui` (cabecera de estado/métricas p50/p95/dropped, tabla navegable, panel detalle, Replay `r`, limpiar `c`, salida `q`/`Ctrl+C`) y `cmd/rift` (`pki init`, `pki issue`, `serve`, `http`, `tcp` con manejo limpio de `SIGINT`/`SIGTERM` verificado en test de proceso real).
 - **Fase 7 — Benchmarks, `tc netem` y README técnico:** `bench/bench_test.go`, `scripts/netem_stress.sh` y tabla de benchmarks + guía de demo local en `README.md`.
+
+### Changed
+
+- Migración de TUI a `charm.land/bubbletea/v2` (`v2.4.1`) y `charm.land/lipgloss/v2` (`v2.1.1`) sobre Go `1.26` y `golangci-lint` v2 (`v2.16.0`).
+- Cierre de `SPEC.md` §9 y `docs/PLAN_REVIEW.md` con todas las decisiones técnicas confirmadas.
+
+### Security
+
+- Auditoría adversarial de seguridad aplicada sobre `pki`, `acl`, `protocol`, `registry`, `proxy`, `server`, `inspector`, `client`, `tui` y `cmd/rift`:
+  - Eliminación de carrera TOCTOU en `max_tunnels` mediante `registry.RegisterWithCheck` atómico bajo mutex.
+  - Redacción de cabeceras sensibles (`Authorization`, `Proxy-Authorization`, `Cookie`, `Set-Cookie`) activa por defecto en el inspector (`--redact-headers=true`) y tope de 64 KB para cabeceras capturadas.
+  - Eliminación de spoofing de `X-Forwarded-For` en `ReverseProxy` L7 y mensajes genéricos en respuestas `502 Bad Gateway`.
+  - Protección SSRF en `Replay` (`CheckRedirect: http.ErrUseLastResponse`, `Proxy: nil`) y cierre inmediato ante streams SSE.
+  - Timeout `RegisterTimeout` en `session.AcceptStream()` contra sockets colgados post-mTLS y `ReadDeadline` inactivo en `http_tap`.
+  - `--pprof` restringido estrictamente a `--metrics-addr` en loopback (`127.0.0.1`, `::1`, `localhost`).
+  - Validación estricta RFC 1123 para subdominios, wildcards ACL por etiqueta, rechazo de caracteres de control en CN y sanitización ANSI en TUI.

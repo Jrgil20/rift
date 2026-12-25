@@ -3,6 +3,7 @@
 package protocol
 
 import (
+	"bytes"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -157,6 +158,9 @@ func ReadFrame(r io.Reader) (byte, []byte, error) {
 // Decode unmarshals a JSON payload into T, wrapping decode failures with ErrInvalidPayload.
 func Decode[T any](data []byte) (T, error) {
 	var v T
+	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
+		return v, fmt.Errorf("%w: null JSON payload", ErrInvalidPayload)
+	}
 	if err := json.Unmarshal(data, &v); err != nil {
 		return v, fmt.Errorf("%w: %w", ErrInvalidPayload, err)
 	}

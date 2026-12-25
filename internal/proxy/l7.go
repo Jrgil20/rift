@@ -9,7 +9,6 @@ import (
 	"net/http/httputil"
 	"strings"
 	"time"
-	"unicode"
 )
 
 // StreamOpener opens a stream connection to an upstream tunnel endpoint.
@@ -36,9 +35,6 @@ func NewL7ReverseProxy(opener StreamOpener, onError func(http.ResponseWriter, *h
 			pr.Out.URL.Scheme = "http"
 			pr.Out.URL.Host = "rift.internal"
 			pr.Out.URL.RawQuery = pr.In.URL.RawQuery
-			if prior, ok := pr.In.Header["X-Forwarded-For"]; ok {
-				pr.Out.Header["X-Forwarded-For"] = append([]string(nil), prior...)
-			}
 			pr.SetXForwarded()
 		},
 		Transport:     transport,
@@ -48,18 +44,14 @@ func NewL7ReverseProxy(opener StreamOpener, onError func(http.ResponseWriter, *h
 				onError(w, r, err)
 				return
 			}
-			writeBadGatewayJSON(w, err)
+			writeBadGatewayJSON(w)
 		},
 	}
 
 	return rp, transport
 }
 
-func writeBadGatewayJSON(w http.ResponseWriter, err error) {
-	msg := "bad gateway"
-	if err != nil {
-		msg = err.Error()
-	}
+func writeBadGatewayJSON(w http.ResponseWriter) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusBadGateway)
 	_ = json.NewEncoder(w).Encode(struct {
@@ -67,7 +59,7 @@ func writeBadGatewayJSON(w http.ResponseWriter, err error) {
 		Message string `json:"message"`
 	}{
 		Error:   "bad_gateway",
-		Message: msg,
+		Message: "upstream tunnel unavailable",
 	})
 }
 
@@ -104,25 +96,32 @@ func ExtractSubdomain(host, baseDomain string) (string, bool) {
 	}
 
 	sub := strings.TrimSuffix(h, suffix)
-	if !isValidSubdomainPrefix(sub) {
+	if !IsValidSubdomain(sub) {
 		return "", false
 	}
 	return sub, true
 }
 
-func isValidSubdomainPrefix(sub string) bool {
-	if sub == "" {
+// IsValidSubdomain reports whether s consists of one or more dot-separated
+// RFC 1123 lowercase DNS labels (1..63 bytes of [a-z0-9-], not starting or
+// ending with '-') with a total length of at most 253 bytes.
+func IsValidSubdomain(s string) bool {
+	if s == "" || len(s) > 253 {
 		return false
 	}
-	for _, r := range sub {
-		if unicode.IsSpace(r) || r == '/' || r == '\\' || r == ':' {
+	labels := strings.Split(s, ".")
+	for _, label := range labels {
+		if len(label) == 0 || len(label) > 63 {
 			return false
 		}
-	}
-	labels := strings.Split(sub, ".")
-	for _, label := range labels {
-		if label == "" {
+		if label[0] == '-' || label[len(label)-1] == '-' {
 			return false
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '-' {
+				return false
+			}
 		}
 	}
 	return true

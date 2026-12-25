@@ -52,6 +52,8 @@ func (b *bufferedConn) CloseWrite() error {
 	return nil
 }
 
+const httpReadHeaderIdleTimeout = 90 * time.Second
+
 func (c *Client) handleHTTPTap(ctx context.Context, stream net.Conn) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -94,10 +96,12 @@ func (c *Client) handleHTTPTap(ctx context.Context, stream net.Conn) {
 	localBR := bufio.NewReader(localConn)
 
 	for {
+		_ = stream.SetReadDeadline(time.Now().Add(httpReadHeaderIdleTimeout))
 		req, err := http.ReadRequest(streamBR)
 		if err != nil {
 			return
 		}
+		_ = stream.SetReadDeadline(time.Time{})
 
 		keepAlive, upgraded := c.handleHTTPTransaction(ctx, req, streamBR, stream, localBR, localConn)
 		if upgraded || !keepAlive {
@@ -123,7 +127,7 @@ func (c *Client) handleHTTPTransaction(
 	if req.URL != nil {
 		path = req.URL.RequestURI()
 	}
-	reqHeaders := req.Header.Clone()
+	reqHeaders := c.captureHeaders(req.Header)
 
 	// WebSocket / Upgrade bypass before buffering request body.
 	if inspector.ShouldBypass(req.Header, nil) {
@@ -169,7 +173,7 @@ func (c *Client) handleHTTPTransaction(
 		_ = resp.Body.Close()
 	}()
 
-	respHeaders := resp.Header.Clone()
+	respHeaders := c.captureHeaders(resp.Header)
 
 	// 101 Switching Protocols bypass: forward status + headers, then raw bridge.
 	if resp.StatusCode == http.StatusSwitchingProtocols {
@@ -212,7 +216,7 @@ func (c *Client) handleHTTPTransaction(
 		if err := resp.Write(stream); err != nil {
 			return false, false
 		}
-		return !(req.Close || resp.Close), false
+		return !req.Close && !resp.Close, false
 	}
 
 	respBuf := inspector.NewBoundedBuffer(inspector.MaxBodyCapture)
@@ -245,6 +249,14 @@ func (c *Client) handleHTTPTransaction(
 		return false, false
 	}
 	return true, false
+}
+
+func (c *Client) captureHeaders(h http.Header) http.Header {
+	capped := inspector.CapHeaders(h, inspector.MaxHeaderCapture)
+	if c.cfg.DisableHeaderRedaction {
+		return capped
+	}
+	return inspector.RedactHeaders(capped)
 }
 
 func (c *Client) emitInspectedEntry(entry inspector.Entry) {

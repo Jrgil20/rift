@@ -145,14 +145,23 @@ func Parse(data []byte) (*Engine, error) {
 		if r.MaxTunnels < 0 {
 			return nil, fmt.Errorf("%w: rule for cn %q has negative max_tunnels %d", ErrInvalidConfig, r.CN, r.MaxTunnels)
 		}
-		for _, pat := range r.AllowedSubdomains {
+		normalizedSubs := make([]string, len(r.AllowedSubdomains))
+		for j, pat := range r.AllowedSubdomains {
+			pat = strings.ToLower(pat)
 			if pat == "" {
 				return nil, fmt.Errorf("%w: rule for cn %q has empty subdomain pattern", ErrInvalidConfig, r.CN)
 			}
-			if _, err := path.Match(pat, ""); err != nil {
-				return nil, fmt.Errorf("%w: rule for cn %q has invalid subdomain pattern %q: %w", ErrInvalidConfig, r.CN, pat, err)
+			for _, lbl := range strings.Split(pat, ".") {
+				if lbl == "" {
+					return nil, fmt.Errorf("%w: rule for cn %q has invalid subdomain pattern %q: empty label", ErrInvalidConfig, r.CN, pat)
+				}
+				if _, err := path.Match(lbl, ""); err != nil {
+					return nil, fmt.Errorf("%w: rule for cn %q has invalid subdomain pattern %q: %w", ErrInvalidConfig, r.CN, pat, err)
+				}
 			}
+			normalizedSubs[j] = pat
 		}
+		r.AllowedSubdomains = normalizedSubs
 		for _, pr := range r.AllowedTCPPorts {
 			if pr.Min < 0 || pr.Max > 65535 || pr.Min > pr.Max {
 				return nil, fmt.Errorf("%w: rule for cn %q has invalid port range %d-%d", ErrInvalidConfig, r.CN, pr.Min, pr.Max)
@@ -196,13 +205,31 @@ func (e *Engine) AllowHTTP(cn, subdomain string, activeTunnels int) error {
 	if rule.MaxTunnels > 0 && activeTunnels >= rule.MaxTunnels {
 		return ErrMaxTunnelsExceeded
 	}
+	sub := strings.ToLower(subdomain)
 	for _, pattern := range rule.AllowedSubdomains {
-		matched, err := path.Match(pattern, subdomain)
-		if err == nil && matched {
+		if matchSubdomainPattern(pattern, sub) {
 			return nil
 		}
 	}
 	return ErrUnauthorized
+}
+
+func matchSubdomainPattern(pattern, subdomain string) bool {
+	patLabels := strings.Split(pattern, ".")
+	subLabels := strings.Split(subdomain, ".")
+	if len(patLabels) != len(subLabels) {
+		return false
+	}
+	for i := range patLabels {
+		if patLabels[i] == "" || subLabels[i] == "" {
+			return false
+		}
+		matched, err := path.Match(patLabels[i], subLabels[i])
+		if err != nil || !matched {
+			return false
+		}
+	}
+	return true
 }
 
 // AllowTCP validates whether cn is authorized to expose port given its current activeTunnels count.

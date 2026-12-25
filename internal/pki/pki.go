@@ -33,9 +33,30 @@ var (
 	// ErrEmptyCN indicates a missing or blank Common Name.
 	ErrEmptyCN = errors.New("pki: empty common name")
 
+	// ErrInvalidCN indicates a Common Name with control characters or leading/trailing whitespace.
+	ErrInvalidCN = errors.New("pki: invalid common name")
+
+	// ErrInvalidValidity indicates a certificate validity window where NotAfter is not after NotBefore.
+	ErrInvalidValidity = errors.New("pki: invalid validity window")
+
 	// ErrInvalidCA indicates a missing, malformed, or non-CA certificate or private key.
 	ErrInvalidCA = errors.New("pki: invalid certificate authority")
 )
+
+func validateCN(cn string) error {
+	if strings.TrimSpace(cn) == "" {
+		return ErrEmptyCN
+	}
+	if strings.TrimSpace(cn) != cn {
+		return fmt.Errorf("%w: leading or trailing whitespace", ErrInvalidCN)
+	}
+	for i := 0; i < len(cn); i++ {
+		if cn[i] < 0x20 || cn[i] == 0x7f {
+			return fmt.Errorf("%w: control character 0x%02x", ErrInvalidCN, cn[i])
+		}
+	}
+	return nil
+}
 
 // CertPair holds PEM-encoded certificate and private key bytes.
 type CertPair struct {
@@ -151,6 +172,9 @@ func InitCA(outDir string) error {
 	if err := os.WriteFile(keyPath, keyPEM, 0o600); err != nil {
 		return fmt.Errorf("pki: write CA private key: %w", err)
 	}
+	if err := os.Chmod(keyPath, 0o600); err != nil {
+		return fmt.Errorf("pki: chmod CA private key: %w", err)
+	}
 
 	return nil
 }
@@ -219,8 +243,11 @@ func IssueCert(
 	if caCert == nil || len(caKey) != ed25519.PrivateKeySize || !caCert.IsCA {
 		return CertPair{}, ErrInvalidCA
 	}
-	if strings.TrimSpace(cn) == "" {
-		return CertPair{}, ErrEmptyCN
+	if err := validateCN(cn); err != nil {
+		return CertPair{}, err
+	}
+	if !notAfter.After(notBefore) {
+		return CertPair{}, fmt.Errorf("%w: notAfter (%s) must be after notBefore (%s)", ErrInvalidValidity, notAfter, notBefore)
 	}
 
 	var extKeyUsage x509.ExtKeyUsage
@@ -295,8 +322,8 @@ func IssueCert(
 // IssueCertFiles loads the CA from caDir, issues a 1-year certificate for cn, and writes
 // <cn>.crt (0644) and <cn>.key (0600) into outDir (defaulting to caDir if outDir is empty).
 func IssueCertFiles(caDir, cn, certType string, sans []string, outDir string) (certPath, keyPath string, err error) {
-	if strings.TrimSpace(cn) == "" {
-		return "", "", ErrEmptyCN
+	if err := validateCN(cn); err != nil {
+		return "", "", err
 	}
 	if strings.ContainsAny(cn, "/\\") || cn == "." || cn == ".." {
 		return "", "", fmt.Errorf("%w: invalid characters in CN %q", ErrEmptyCN, cn)
@@ -329,6 +356,9 @@ func IssueCertFiles(caDir, cn, certType string, sans []string, outDir string) (c
 	}
 	if err := os.WriteFile(keyPath, pair.KeyPEM, 0o600); err != nil {
 		return "", "", fmt.Errorf("pki: write private key: %w", err)
+	}
+	if err := os.Chmod(keyPath, 0o600); err != nil {
+		return "", "", fmt.Errorf("pki: chmod private key: %w", err)
 	}
 
 	return certPath, keyPath, nil
