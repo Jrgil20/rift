@@ -1,0 +1,16 @@
+# Binaries & build artifacts
+bin/
+*.exe
+*.out
+coverage.txt
+
+# Local PKI / runtime files
+*.key
+*.crt
+*.pem
+
+# OS / Editor
+.DS_Store
+.idea/
+.vscode/
+*.swp
